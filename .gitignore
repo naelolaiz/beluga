@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Generated audio & preview renders
+*.wav
+*.flac
+*.mp3
+*.ogg
+*_spectrogram.png
+*_canvas.png
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

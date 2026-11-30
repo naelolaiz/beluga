@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Beluga — Graphic Score &amp; Spectrogram IFFT Synthesizer</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar Controls -->
+    <aside class="sidebar">
+      <div class="brand">
+        <h1>Beluga</h1>
+        <span>IFFT Spectrogram Synth</span>
+      </div>
+
+      <!-- 1. Source Image / SVG -->
+      <section class="card">
+        <div class="card-title">
+          <span>1. Source Bitmap / SVG</span>
+        </div>
+        <div id="dropzone" class="dropzone" tabindex="0">
+          Drop PNG / JPG / WebP / SVG here, or click to browse
+          <input id="fileInput" type="file" accept="image/*,.svg" hidden />
+        </div>
+        <div id="fileName" class="file-name"></div>
+        <div class="grid-2">
+          <button id="btnDemoCaryevschi" class="mini" title="Procedural vector reconstruction of Pedro Caryevschi's Analogías Parabolóides 1">
+            Demo: Caryevschi Score
+          </button>
+          <button id="btnDemo4Ch" class="mini" title="4-channel transparent SVG (blue, yellow, red, alpha)">
+            Demo: 4-Ch Colors
+          </button>
+        </div>
+
+        <label class="field">Crop normalized (x0, y0, x1, y1)</label>
+        <div class="grid-4">
+          <input id="cropX0" type="number" min="0" max="1" step="0.01" value="0" />
+          <input id="cropY0" type="number" min="0" max="1" step="0.01" value="0" />
+          <input id="cropX1" type="number" min="0" max="1" step="0.01" value="1" />
+          <input id="cropY1" type="number" min="0" max="1" step="0.01" value="1" />
+        </div>
+
+        <div class="grid-2">
+          <label class="field">Polarity
+            <select id="polarity">
+              <option value="auto" selected>auto</option>
+              <option value="dark">dark (on white)</option>
+              <option value="light">light (on black)</option>
+            </select>
+          </label>
+          <label class="field">Background
+            <select id="bgColor">
+              <option value="auto" selected>auto</option>
+              <option value="white">white</option>
+              <option value="black">black</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="grid-3 row">
+          <label class="field" style="flex:1">Threshold
+            <input id="threshold" type="number" min="0" max="0.95" step="0.05" value="0" />
+          </label>
+          <label class="field" style="flex:1">Gamma
+            <input id="gamma" type="number" min="0.2" max="5" step="0.1" value="1.0" />
+          </label>
+          <label class="field" style="flex:1">Blur (px)
+            <input id="blurPx" type="number" min="0" max="6" step="0.25" value="0" />
+          </label>
+        </div>
+      </section>
+
+      <!-- 2. Frequency & Time Axis -->
+      <section class="card">
+        <div class="card-title">2. Frequency &amp; Time Axis</div>
+        <div class="grid-2">
+          <label class="field">Scale
+            <select id="scaleMode">
+              <option value="notes" selected>notes (log pitch)</option>
+              <option value="log">log (Hz)</option>
+              <option value="linear">linear (Hz)</option>
+            </select>
+          </label>
+          <label class="field">Duration (s)
+            <input id="duration" type="number" min="0.5" max="60" step="0.5" value="12" />
+          </label>
+        </div>
+        <div class="grid-2">
+          <label class="field">Bottom (fmin / note)
+            <input id="fmin" type="text" value="C3" />
+          </label>
+          <label class="field">Top (fmax / note)
+            <input id="fmax" type="text" value="G6" />
+          </label>
+        </div>
+        <label class="field">Octave Shift (<span id="octaveVal">0.00</span> oct)
+          <input id="octaveShift" type="range" min="-2" max="2" step="0.25" value="0" />
+        </label>
+      </section>
+
+      <!-- 3. IFFT & Synth Parameters (placed high so FFT Window Size is immediately visible!) -->
+      <details class="card" open>
+        <summary class="card-title">3. IFFT Window &amp; Synth Parameters</summary>
+        <div class="card-body">
+          <div class="grid-2">
+            <label class="field">FFT Window Size
+              <select id="nFft">
+                <option value="512">512</option>
+                <option value="1024">1024</option>
+                <option value="2048">2048</option>
+                <option value="4096" selected>4096</option>
+                <option value="8192">8192</option>
+                <option value="16384">16384</option>
+                <option value="32768">32768</option>
+                <option value="65536">65536</option>
+              </select>
+            </label>
+            <label class="field">Overlap (Hop)
+              <select id="hopDiv">
+                <option value="4">4× (N/4)</option>
+                <option value="8" selected>8× (N/8)</option>
+                <option value="16">16× (N/16)</option>
+              </select>
+            </label>
+          </div>
+          <div class="grid-2">
+            <label class="field">Phase
+              <select id="phaseMode">
+                <option value="griffin-lim" selected>griffin-lim</option>
+                <option value="random">random</option>
+                <option value="zero">zero</option>
+              </select>
+            </label>
+            <label class="field">Griffin-Lim Iters
+              <input id="glIters" type="number" min="0" max="64" step="2" value="18" />
+            </label>
+          </div>
+          <label class="field">Timbre
+            <select id="timbre">
+              <option value="pure" selected>pure (sine-like)</option>
+              <option value="warm">warm (analog)</option>
+              <option value="bright">bright (saw-like)</option>
+              <option value="hollow">hollow (odd harm.)</option>
+              <option value="noise">noise (bandpass)</option>
+            </select>
+          </label>
+          <label class="field">Spectral Tilt (<span id="tiltVal">0.0</span> dB/oct)
+            <input id="spectralTilt" type="range" min="-6" max="6" step="0.5" value="0" />
+          </label>
+          <div class="row" style="justify-content:space-between">
+            <label style="display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--muted)">
+              <input id="equalLoudness" type="checkbox" checked /> Equal-loudness
+            </label>
+            <select id="normMode" style="width:120px">
+              <option value="global" selected>norm: global</option>
+              <option value="per-channel">norm: per-ch</option>
+            </select>
+          </div>
+        </div>
+      </details>
+
+      <!-- 4. Multi-Channel Color & Live Mixer -->
+      <details class="card" open>
+        <summary class="card-title">
+          <span>4. Channels (up to 4) &amp; Mixer</span>
+          <button id="btnPresetBYRA" class="mini" title="Enable 4 channels: blue, yellow, red, alpha">B/Y/R/A</button>
+        </summary>
+        <div class="card-body">
+          <label class="field">Color Mode
+            <select id="colorMode">
+              <option value="unmix" selected>unmix (clean color separation)</option>
+              <option value="raw">raw (direct RGBA channels)</option>
+            </select>
+          </label>
+          <div id="channelContainer" style="display:flex;flex-direction:column;gap:6px;"></div>
+        </div>
+      </details>
+
+      <!-- 5. Audio Transformations (Horizontal Time & Vertical Pitch/Freq) -->
+      <details class="card" open>
+        <summary class="card-title">
+          <span>5. Audio Transformations</span>
+          <button id="btnResetTx" class="mini" title="Reset all audio transformations to 1:1">Reset</button>
+        </summary>
+        <div class="card-body">
+          <label class="field">Time Scale (<span id="timeScaleVal">1.00</span>× — pitch unchanged)
+            <input id="timeScale" type="range" min="0.25" max="4" step="0.05" value="1" />
+          </label>
+          <div class="grid-2">
+            <label class="field">Pitch Scale (<span id="pitchScaleVal">1.00</span>×)
+              <input id="pitchScale" type="range" min="0.25" max="3" step="0.05" value="1" />
+            </label>
+            <label class="field">Pitch Anchor
+              <select id="pitchAnchor">
+                <option value="center" selected>center</option>
+                <option value="bottom">bottom</option>
+              </select>
+            </label>
+          </div>
+          <label class="field">Linear Freq Shift (<span id="freqShiftVal">0</span> Hz)
+            <input id="freqShiftHz" type="range" min="-1000" max="1000" step="10" value="0" />
+          </label>
+          <div class="grid-2">
+            <label class="field">Time Shift (<span id="timeShiftVal">0</span>%)
+              <input id="timeShift" type="range" min="-50" max="50" step="1" value="0" />
+            </label>
+            <label class="field">Shear (<span id="shearVal">0.00</span>)
+              <input id="shear" type="range" min="-1" max="1" step="0.05" value="0" />
+            </label>
+          </div>
+          <div class="row" style="justify-content:space-between">
+            <label class="draw-check"><input id="chkReverseTime" type="checkbox" /> Retrograde (Flip X)</label>
+            <label class="draw-check"><input id="chkInvertPitch" type="checkbox" /> Invert Pitch (Flip Y)</label>
+          </div>
+          <button id="btnBakeTx" class="mini" title="Permanently apply Pitch Scale / Shear / Flips / Time Shift to the editable canvas (undoable)">
+            Bake Transform to Canvas
+          </button>
+        </div>
+      </details>
+
+      <!-- 6. Sticky Actions -->
+      <div class="sticky-actions">
+        <button id="btnSynthesize" class="primary">⚡ Synthesize Audio (IFFT)</button>
+        <div class="grid-2">
+          <button id="btnExportWav" disabled>Export WAV</button>
+          <button id="btnExportPng" disabled>Export Spec PNG</button>
+        </div>
+        <button id="btnExportDrawPng" disabled>Export Drawing PNG</button>
+      </div>
+    </aside>
+
+    <!-- Main Player & Vertically Stacked Spectrogram Viewer -->
+    <main class="main">
+      <div class="transport">
+        <button id="btnPlay" disabled>▶ Play</button>
+        <button id="btnStop" disabled>■ Stop</button>
+        <label style="display:flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);cursor:pointer">
+          <input id="chkLoop" type="checkbox" /> Loop
+        </label>
+        <div id="timecode" class="timecode">00:00.00 / 00:00.00</div>
+        <div id="hoverReadout" class="hover-readout">Draw on top panel • Drag panel bottom border to scale Y • Space = Play</div>
+        <div class="master-wrap" style="width:150px" title="Live playback tape speed (coupled speed + pitch)">
+          <span>Speed <strong id="tapeSpeedVal">1.0×</strong></span>
+          <input id="tapeSpeed" type="range" min="0.25" max="2" step="0.05" value="1" />
+        </div>
+        <div class="master-wrap">
+          <span>Master</span>
+          <input id="masterVol" type="range" min="0" max="120" value="85" />
+        </div>
+      </div>
+
+      <!-- Interactive Drawing Toolbar -->
+      <div class="draw-toolbar" id="drawToolbar">
+        <div class="draw-group">
+          <button id="btnNewWhite" class="mini" title="New blank white paper canvas (dark ink mode)">New White</button>
+          <button id="btnNewBlack" class="mini" title="New blank dark spectrogram canvas (light mode)">New Black</button>
+          <button id="btnNewTrans" class="mini" title="New transparent RGBA canvas (ideal for 4-ch color + alpha)">New Transp.</button>
+          <button id="btnClearDraw" class="mini" title="Clear canvas to background">Clear</button>
+          <button id="btnUndo" class="mini" title="Undo (Ctrl+Z)" disabled>↶</button>
+          <button id="btnRedo" class="mini" title="Redo (Ctrl+Shift+Z)" disabled>↷</button>
+        </div>
+
+        <div class="draw-sep"></div>
+
+        <div class="draw-group" id="toolGroup">
+          <button class="tool-btn" data-tool="scrub" title="Scrub playhead on all panels (S)">Scrub</button>
+          <button class="tool-btn active" data-tool="brush" title="Freehand brush (B)">✎ Brush</button>
+          <button class="tool-btn" data-tool="line" title="Straight glissando line — hold Shift to snap H/V (L)">╱ Line</button>
+          <button class="tool-btn" data-tool="arc" title="1-drag parabolic arc — hold Alt to flip bend, wheel adjusts curvature (A)">⌢ Arc</button>
+          <button class="tool-btn" data-tool="curve" title="2-step quadratic Bézier parabola — drag start→end, then bend; Esc cancels (Q)">⌒ Curve</button>
+          <button class="tool-btn" data-tool="eraser" title="Eraser (E)">⌫ Eraser</button>
+        </div>
+
+        <div class="draw-sep"></div>
+
+        <div class="draw-group" id="swatchGroup" title="Channel-synced drawing color swatches">
+          <button class="swatch-btn" data-swatch="0"></button>
+          <button class="swatch-btn" data-swatch="1"></button>
+          <button class="swatch-btn" data-swatch="2"></button>
+          <button class="swatch-btn" data-swatch="3"></button>
+          <input id="drawColorPicker" type="color" value="#111111" title="Custom drawing color" />
+        </div>
+
+        <div class="draw-sep"></div>
+
+        <div class="draw-group">
+          <label class="draw-slider">Size <span id="brushSizeVal">5</span>
+            <input id="brushSize" type="range" min="1" max="40" step="1" value="5" />
+          </label>
+          <label class="draw-slider">Opac <span id="brushOpacityVal">1.0</span>
+            <input id="brushOpacity" type="range" min="0.05" max="1" step="0.05" value="1" />
+          </label>
+          <label class="draw-slider">Soft <span id="brushSoftVal">0</span>
+            <input id="brushSoft" type="range" min="0" max="12" step="1" value="0" />
+          </label>
+        </div>
+
+        <div class="draw-sep"></div>
+
+        <div class="draw-group">
+          <label class="draw-check" title="Non-destructive pitch & time visual guide overlay (never synthesized into audio)">
+            <input id="chkGuideGrid" type="checkbox" checked /> Grid
+          </label>
+          <label class="draw-check" title="Snap vertical brush/line Y to nearest 12-TET semitone in 'notes' mode">
+            <input id="chkSnapPitch" type="checkbox" /> Snap Pitch
+          </label>
+          <label class="draw-check" title="Automatically re-synthesize when you finish a stroke (best for durations <= 10s)">
+            <input id="chkAutoSynth" type="checkbox" /> Auto-Synth
+          </label>
+        </div>
+
+        <div class="draw-sep"></div>
+
+        <div class="draw-group" title="Independent View Scaling (Ctrl+Wheel = Zoom X, Shift+Wheel = Zoom Y, drag panel bottom border = Zoom Y)">
+          <label class="draw-slider">Zoom X <span id="zoomXVal">1.0×</span>
+            <input id="zoomX" type="range" min="1" max="12" step="0.1" value="1" />
+          </label>
+          <label class="draw-slider">Zoom Y <span id="zoomYVal">1.0×</span>
+            <input id="zoomY" type="range" min="0.5" max="5" step="0.05" value="1" />
+          </label>
+          <button id="btnZoomFit" class="mini" title="Reset View Zoom to 1:1 (key: 0)">Fit</button>
+          <label class="draw-check" title="Auto-scroll horizontally to follow playhead when zoomed in">
+            <input id="chkFollowPlayhead" type="checkbox" checked /> Follow
+          </label>
+        </div>
+      </div>
+
+      <div class="stack-scroll" id="stackScroll">
+        <canvas id="stackCanvas" class="stack-canvas"></canvas>
+      </div>
+
+      <footer class="statusbar">
+        <span id="statusText">Ready — draw on the top canvas, drop a bitmap/SVG, or try a built-in demo.</span>
+        <span>Beluga • Inspired by F. von Reichenbach's Catalina (CLAEM, 1967)</span>
+      </footer>
+    </main>
+  </div>
+
+  <script src="dsp.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
