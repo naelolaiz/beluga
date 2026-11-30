@@ -544,7 +544,8 @@ class SynthWorker(QtCore.QThread):
             else:
                 self.progress.emit("Loading image / SVG / PDF...")
                 rgba = core.load_input_image(
-                    Path(p["input_path"]), dpi=p["dpi"], pdf_page=p["pdf_page"], crop=p["crop"]
+                    Path(p["input_path"]), dpi=p["dpi"], pdf_page=p["pdf_page"], crop=p["crop"],
+                    ignore_text=bool(p.get("ignore_text", True)),
                 )
 
             scale = p["scale"]
@@ -1697,10 +1698,10 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         if initial_file and os.path.exists(initial_file):
             self._load_file(initial_file)
         else:
-            default_pdf = SCRIPT_DIR / "examples" / "AR-BeUNQ_FFVR-ITDT-67_clean.pdf"
-            if not default_pdf.exists():
-                default_pdf = SCRIPT_DIR / "AR-BeUNQ_FFVR-ITDT-67_clean.pdf"
-            if default_pdf.exists():
+            default_score = SCRIPT_DIR / "examples" / "caryevschi_paraboloides_1.svg"
+            if not default_score.exists():
+                default_score = SCRIPT_DIR / "examples" / "AR-BeUNQ_FFVR-ITDT-67_clean.pdf"
+            if default_score.exists():
                 self._apply_caryevschi_preset()
             else:
                 self._new_blank_canvas("white")
@@ -1802,12 +1803,17 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         self.sp_dpi = QtWidgets.QSpinBox()
         self.sp_dpi.setRange(72, 400)
         self.sp_dpi.setValue(180)
+        self.chk_ignore_text = QtWidgets.QCheckBox("Ignore SVG/PDF text layers")
+        self.chk_ignore_text.setChecked(True)
+        self.chk_ignore_text.setToolTip("Exclude text/title/metadata layers when rasterizing PDF or SVG files")
+        self.chk_ignore_text.toggled.connect(lambda _: self._load_file(self.input_path) if self.input_path else None)
         form_img.addRow("Polarity:", self.cb_polarity)
         form_img.addRow("Background:", self.cb_bg)
         form_img.addRow("Threshold:", self.sp_threshold)
         form_img.addRow("Gamma:", self.sp_gamma)
         form_img.addRow("Blur (px):", self.sp_blur)
         form_img.addRow("SVG/PDF DPI:", self.sp_dpi)
+        form_img.addRow("", self.chk_ignore_text)
         gf.addLayout(form_img)
         sb.addWidget(grp_file)
 
@@ -2469,7 +2475,10 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         self.lbl_file.setToolTip(path)
         self.status_lbl.setText(f"Loaded: {path}")
         try:
-            rgba = core.load_input_image(Path(path), dpi=self.sp_dpi.value(), crop=self._current_crop())
+            rgba = core.load_input_image(
+                Path(path), dpi=self.sp_dpi.value(), crop=self._current_crop(),
+                ignore_text=self.chk_ignore_text.isChecked(),
+            )
             scale = self.cb_scale.currentText()
             fmin_hz = core.parse_freq_or_note(self.ed_fmin.text(), scale) * (2.0 ** self.sp_octave.value())
             fmax_hz = core.parse_freq_or_note(self.ed_fmax.text(), scale) * (2.0 ** self.sp_octave.value())
@@ -2479,18 +2488,41 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
             self.status_lbl.setText(f"Preview error: {exc}")
 
     def _apply_caryevschi_preset(self):
+        svg = SCRIPT_DIR / "examples" / "caryevschi_paraboloides_1.svg"
+        if svg.exists():
+            self.sp_x0.setValue(0.0)
+            self.sp_y0.setValue(0.0)
+            self.sp_x1.setValue(1.0)
+            self.sp_y1.setValue(1.0)
+            self.cb_polarity.setCurrentText("dark")
+            self.cb_bg.setCurrentText("white")
+            self.sp_threshold.setValue(0.15)
+            self.sp_gamma.setValue(1.40)
+            self.cb_scale.setCurrentText("notes")
+            self.ed_fmin.setText("C3")
+            self.ed_fmax.setText("G6")
+            self.sp_duration.setValue(30.0)
+            self.sp_octave.setValue(0.0)
+            self.cb_color_mode.setCurrentText("unmix")
+            self.ch_rows[0]["chk"].setChecked(True)
+            self.ch_rows[0]["cmb"].setCurrentText("luma")
+            for i in range(1, 4):
+                self.ch_rows[i]["chk"].setChecked(False)
+            self._load_file(str(svg))
+            return
+
         pdf = SCRIPT_DIR / "examples" / "AR-BeUNQ_FFVR-ITDT-67_clean.pdf"
         if not pdf.exists():
             pdf = SCRIPT_DIR / "AR-BeUNQ_FFVR-ITDT-67_clean.pdf"
         if not pdf.exists():
             pdf = SCRIPT_DIR / "AR-BeUNQ_FFVR-ITDT-67.pdf"
         if not pdf.exists():
-            QtWidgets.QMessageBox.information(self, "Preset", "examples/AR-BeUNQ_FFVR-ITDT-67_clean.pdf not found.")
+            QtWidgets.QMessageBox.information(self, "Preset", "Caryevschi example score not found.")
             return
-        self.sp_x0.setValue(0.1060)
+        self.sp_x0.setValue(0.1070)
         self.sp_y0.setValue(0.0450)
         self.sp_x1.setValue(0.9360)
-        self.sp_y1.setValue(0.9110)
+        self.sp_y1.setValue(0.9040)
         self.cb_polarity.setCurrentText("dark")
         self.cb_bg.setCurrentText("white")
         self.sp_threshold.setValue(0.35)
@@ -2598,6 +2630,7 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
             "dpi": self.sp_dpi.value(),
             "pdf_page": 1,
             "crop": None,
+            "ignore_text": self.chk_ignore_text.isChecked(),
             "channels": ch_specs,
             "polarity": self.cb_polarity.currentText(),
             "bg": self.cb_bg.currentText().strip() or "auto",

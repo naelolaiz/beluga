@@ -73,6 +73,9 @@
             <input id="blurPx" type="number" min="0" max="6" step="0.25" value="0" />
           </label>
         </div>
+        <label class="draw-check" title="Strip <text>/<tspan> elements when loading SVG files so titles and annotations are not synthesized">
+          <input id="chkIgnoreText" type="checkbox" checked /> Ignore SVG text layers
+        </label>
       </section>
 
       <!-- 2. Frequency & Time Axis -->
@@ -234,7 +237,7 @@
         </div>
         <div class="grid-2">
           <button id="btnExportDrawPng" disabled>Export Drawing PNG</button>
-          <button id="btnExportVideo" disabled title="Record synchronized WebM / MP4 video with moving playback cursor and audio">Export Video</button>
+          <button id="btnExportVideo" disabled title="Export synchronized MP4 video with moving playback cursor and rendered audio">Export MP4</button>
         </div>
       </div>
     </aside>
@@ -373,6 +376,7 @@
   </div>
 
   <script src="dsp.js"></script>
+  <script src="mp4mux.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

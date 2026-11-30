@@ -399,16 +399,19 @@ def load_input_image(
     svg_width: Optional[int] = None,
     pdf_page: int = 1,
     crop: Optional[Tuple[float, float, float, float]] = None,
+    ignore_text: bool = True,
 ) -> np.ndarray:
     """
     Load bitmap, SVG, or PDF into an RGBA float64 numpy array of shape (H, W, 4) in [0, 1].
+    When ignore_text=True (default), text layers (<text>/<tspan> in SVG, PDF text operators
+    via Ghostscript -dFILTERTEXT) are excluded so titles and annotations are not synthesized.
     """
     ext = path.suffix.lower()
 
     if ext == ".svg":
-        img = _rasterize_svg(path, dpi=dpi, width=svg_width)
+        img = _rasterize_svg(path, dpi=dpi, width=svg_width, ignore_text=ignore_text)
     elif ext == ".pdf":
-        img = _rasterize_pdf(path, dpi=dpi, page=pdf_page)
+        img = _rasterize_pdf(path, dpi=dpi, page=pdf_page, ignore_text=ignore_text)
     else:
         img = Image.open(path).convert("RGBA")
 
@@ -429,56 +432,99 @@ def load_input_image(
     return arr
 
 
-def _rasterize_svg(path: Path, dpi: int = 200, width: Optional[int] = None) -> Image.Image:
-    # Try cairosvg first if installed
+def _strip_svg_text_file(path: Path) -> Optional[Path]:
+    """Return path to a temp SVG with <text>/<tspan>/<textPath> nodes removed."""
+    import xml.etree.ElementTree as ET
     try:
-        import cairosvg  # type: ignore
+        tree = ET.parse(str(path))
+        root = tree.getroot()
+        text_tags = {"text", "tspan", "textpath"}
+        def _prune(elem):
+            for child in list(elem):
+                local = child.tag.split("}")[-1].lower()
+                if local in text_tags:
+                    elem.remove(child)
+                else:
+                    _prune(child)
+        _prune(root)
+        with tempfile.NamedTemporaryFile(suffix=".svg", delete=False) as tf:
+            tmp_svg = Path(tf.name)
+        tree.write(str(tmp_svg), encoding="utf-8", xml_declaration=True)
+        return tmp_svg
+    except Exception:
+        return None
+
+
+def _rasterize_svg(path: Path, dpi: int = 200, width: Optional[int] = None, ignore_text: bool = True) -> Image.Image:
+    tmp_svg: Optional[Path] = _strip_svg_text_file(path) if ignore_text else None
+    src_path = tmp_svg if tmp_svg is not None else path
+    try:
+        # Try cairosvg first if installed
+        try:
+            import cairosvg  # type: ignore
+            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                tmp_png = tf.name
+            try:
+                kwargs = {"url": str(src_path), "write_to": tmp_png, "dpi": dpi}
+                if width:
+                    kwargs["output_width"] = width
+                cairosvg.svg2png(**kwargs)
+                return Image.open(tmp_png).convert("RGBA")
+            finally:
+                if os.path.exists(tmp_png):
+                    os.unlink(tmp_png)
+        except ImportError:
+            pass
+
         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
             tmp_png = tf.name
         try:
-            kwargs = {"url": str(path), "write_to": tmp_png, "dpi": dpi}
-            if width:
-                kwargs["output_width"] = width
-            cairosvg.svg2png(**kwargs)
-            return Image.open(tmp_png).convert("RGBA")
+            if shutil.which("rsvg-convert"):
+                cmd = ["rsvg-convert", "--format=png", f"--dpi-x={dpi}", f"--dpi-y={dpi}"]
+                if width:
+                    cmd += [f"--width={width}"]
+                cmd += ["-o", tmp_png, str(src_path)]
+                subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                return Image.open(tmp_png).convert("RGBA")
+            if shutil.which("inkscape"):
+                cmd = ["inkscape", str(src_path), f"--export-filename={tmp_png}", f"--export-dpi={dpi}"]
+                if width:
+                    cmd += [f"--export-width={width}"]
+                subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                return Image.open(tmp_png).convert("RGBA")
+            if shutil.which("convert"):
+                cmd = ["convert", "-background", "none", "-density", str(dpi), str(src_path), tmp_png]
+                subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                return Image.open(tmp_png).convert("RGBA")
+            raise RuntimeError(
+                "Cannot rasterize SVG: install 'rsvg-convert' (librsvg), 'inkscape', "
+                "'ImageMagick', or 'pip install cairosvg'."
+            )
         finally:
             if os.path.exists(tmp_png):
                 os.unlink(tmp_png)
-    except ImportError:
-        pass
-
-    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
-        tmp_png = tf.name
-    try:
-        if shutil.which("rsvg-convert"):
-            cmd = ["rsvg-convert", "--format=png", f"--dpi-x={dpi}", f"--dpi-y={dpi}"]
-            if width:
-                cmd += [f"--width={width}"]
-            cmd += ["-o", tmp_png, str(path)]
-            subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            return Image.open(tmp_png).convert("RGBA")
-        if shutil.which("inkscape"):
-            cmd = ["inkscape", str(path), f"--export-filename={tmp_png}", f"--export-dpi={dpi}"]
-            if width:
-                cmd += [f"--export-width={width}"]
-            subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            return Image.open(tmp_png).convert("RGBA")
-        if shutil.which("convert"):
-            cmd = ["convert", "-background", "none", "-density", str(dpi), str(path), tmp_png]
-            subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            return Image.open(tmp_png).convert("RGBA")
-        raise RuntimeError(
-            "Cannot rasterize SVG: install 'rsvg-convert' (librsvg), 'inkscape', "
-            "'ImageMagick', or 'pip install cairosvg'."
-        )
     finally:
-        if os.path.exists(tmp_png):
-            os.unlink(tmp_png)
+        if tmp_svg is not None and tmp_svg.exists():
+            tmp_svg.unlink()
 
 
-def _rasterize_pdf(path: Path, dpi: int = 200, page: int = 1) -> Image.Image:
+def _rasterize_pdf(path: Path, dpi: int = 200, page: int = 1, ignore_text: bool = True) -> Image.Image:
+    # When ignore_text=True, Ghostscript -dFILTERTEXT cleanly excludes PDF text/metadata layers!
+    if ignore_text and shutil.which("gs"):
+        with tempfile.TemporaryDirectory() as td:
+            out_png = os.path.join(td, "page.png")
+            cmd = [
+                "gs", "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE",
+                "-dFILTERTEXT", "-sDEVICE=png16m", f"-r{dpi}",
+                f"-dFirstPage={page}", f"-dLastPage={page}",
+                f"-sOutputFile={out_png}", str(path),
+            ]
+            subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if os.path.exists(out_png):
+                return Image.open(out_png).convert("RGBA")
+
     if not shutil.which("pdftoppm"):
-        raise RuntimeError("Cannot rasterize PDF: 'pdftoppm' (poppler-utils) is required.")
+        raise RuntimeError("Cannot rasterize PDF: 'gs' (Ghostscript) or 'pdftoppm' (poppler-utils) is required.")
     with tempfile.TemporaryDirectory() as td:
         prefix = os.path.join(td, "page")
         cmd = [
@@ -1574,6 +1620,7 @@ def synthesize_image_to_audio(
     svg_width: Optional[int] = None,
     pdf_page: int = 1,
     crop: Optional[Tuple[float, float, float, float]] = None,
+    ignore_text: bool = True,
     spectrogram_path: Optional[str] = None,
     show_input_in_plot: bool = False,
     split_channels: bool = False,
@@ -1605,7 +1652,7 @@ def synthesize_image_to_audio(
     ch_list = channels if channels else ["luma"]
 
     print(f"[1/4] Loading {in_path} ...")
-    rgba = load_input_image(in_path, dpi=dpi, svg_width=svg_width, pdf_page=pdf_page, crop=crop)
+    rgba = load_input_image(in_path, dpi=dpi, svg_width=svg_width, pdf_page=pdf_page, crop=crop, ignore_text=ignore_text)
     print(f"      Image size: {rgba.shape[1]}x{rgba.shape[0]} RGBA")
 
     eff_duration = max(0.1, duration * max(0.1, time_scale))
@@ -1774,6 +1821,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--dpi", type=int, default=200, help="Rasterization DPI for SVG/PDF inputs (default: 200)")
     p.add_argument("--svg-width", type=int, default=None, help="Optional target pixel width for SVG rasterization")
     p.add_argument("--pdf-page", type=int, default=1, help="Page number to render for PDF inputs (default: 1)")
+    p.add_argument("--keep-text", action="store_true",
+                   help="Include SVG/PDF text layers in synthesis (by default, text/metadata layers are ignored)")
 
     # IFFT / STFT parameters
     p.add_argument("--sr", type=int, default=48000, help="Audio sample rate in Hz (default: 48000)")
@@ -1879,6 +1928,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         svg_width=args.svg_width,
         pdf_page=args.pdf_page,
         crop=parse_crop_arg(args.crop),
+        ignore_text=not args.keep_text,
         spectrogram_path=spec_path,
         show_input_in_plot=args.show_input,
         split_channels=args.split_channels,

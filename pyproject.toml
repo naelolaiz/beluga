@@ -1,0 +1,29 @@
+[project]
+name = "beluga"
+version = "0.1.0"
+description = "Interactive graphic-score-to-audio IFFT synthesizer, Ambisonics B-Format studio, and player (inspired by Fernando von Reichenbach's Catalina, 1967)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "matplotlib>=3.7",
+    "Pillow>=10.0",
+    "PyQt6>=6.5",
+]
+
+[project.optional-dependencies]
+audio = ["sounddevice>=0.4"]
+svg = ["cairosvg>=2.7"]
+
+[project.scripts]
+beluga = "beluga:main"
+beluga-qt = "beluga_qt:main"
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = ["beluga", "beluga_qt"]

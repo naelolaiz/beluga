@@ -660,8 +660,20 @@
     });
   }
 
+  function stripSvgText(svgText) {
+    try {
+      const doc = new DOMParser().parseFromString(svgText, "image/svg+xml");
+      if (doc.querySelector("parsererror")) return svgText;
+      doc.querySelectorAll("text, tspan, textPath").forEach((el) => el.remove());
+      return new XMLSerializer().serializeToString(doc);
+    } catch (_) {
+      return svgText;
+    }
+  }
+
   async function loadSvgText(svgText, label, bgMode = "white") {
-    const blob = new Blob([svgText], { type: "image/svg+xml;charset=utf-8" });
+    const cleanSvg = ($("chkIgnoreText") && $("chkIgnoreText").checked) ? stripSvgText(svgText) : svgText;
+    const blob = new Blob([cleanSvg], { type: "image/svg+xml;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     await loadImageFromBlobOrUrl(url, label, true, bgMode);
   }
@@ -2080,15 +2092,24 @@
   // -------------------------------------------------------------------------
   function handleFile(file) {
     if (!file) return;
+    const isSvg = file.type === "image/svg+xml" || /\.svg$/i.test(file.name);
+    const done = () => {
+      state.synthResult = null;
+      stopPlayback();
+      $("btnPlay").disabled = true;
+      $("btnStop").disabled = true;
+      setStatus(`Loaded "${file.name}". Draw on top if desired, then click ⚡ Synthesize Audio.`);
+    };
+    if (isSvg) {
+      file.text()
+        .then((txt) => loadSvgText(txt, file.name, "transparent"))
+        .then(done)
+        .catch((err) => setStatus(err.message));
+      return;
+    }
     const url = URL.createObjectURL(file);
     loadImageFromBlobOrUrl(url, file.name, true)
-      .then(() => {
-        state.synthResult = null;
-        stopPlayback();
-        $("btnPlay").disabled = true;
-        $("btnStop").disabled = true;
-        setStatus(`Loaded "${file.name}". Draw on top if desired, then click ⚡ Synthesize Audio.`);
-      })
+      .then(done)
       .catch((err) => setStatus(err.message));
   }
 
@@ -2464,22 +2485,246 @@
       }, "image/png");
     });
 
-    // Browser-native Synchronized Video Export (Canvas captureStream + Web Audio MediaRecorder)
+    // Helper: mix rendered multi-channel audio -> stereo Float32Arrays [L, R] at targetSr
+    function mixRenderedStereo(res, targetSr, tapeRate) {
+      const { channels, sr, activeIndices, isAmbisonics } = res;
+      const anySolo = activeIndices.some((idx) => state.mixer[idx].solo);
+      const masterG = parseFloat($("masterVol").value) / 100;
+      const nSrc = channels[0].length;
+      const step = (sr / targetSr) * tapeRate;
+      const nOut = Math.max(1, Math.round(nSrc / step));
+      const outL = new Float32Array(nOut);
+      const outR = new Float32Array(nOut);
+
+      const weights = channels.map((_, c) => {
+        const ch = state.mixer[activeIndices[c]];
+        const on = anySolo ? ch.solo : !ch.mute;
+        const g = (on ? ch.gain : 0.0) * masterG;
+        if (isAmbisonics && channels.length === 4 && c < 4) {
+          const [mL, mR] = BFORMAT_STEREO_MATRIX[c];
+          return [g * mL, g * mR];
+        }
+        const pan = Math.max(-1, Math.min(1, ch.pan));
+        const ang = (pan + 1) * (Math.PI / 4);
+        return [g * Math.cos(ang), g * Math.sin(ang)];
+      });
+
+      for (let i = 0; i < nOut; i++) {
+        const pos = i * step;
+        const i0 = Math.min(nSrc - 1, Math.floor(pos));
+        const i1 = Math.min(nSrc - 1, i0 + 1);
+        const fr = pos - i0;
+        let l = 0, r = 0;
+        for (let c = 0; c < channels.length; c++) {
+          const [wL, wR] = weights[c];
+          if (wL === 0 && wR === 0) continue;
+          const sig = channels[c];
+          const s = (1 - fr) * sig[i0] + fr * sig[i1];
+          l += s * wL;
+          r += s * wR;
+        }
+        outL[i] = Math.tanh(l * 0.95) / 0.95;
+        outR[i] = Math.tanh(r * 0.95) / 0.95;
+      }
+      return { outL, outR, nOut };
+    }
+
+    // Tier 1: Fast offline MP4 export via WebCodecs + pure-JS BelugaMP4Muxer (zero external deps!)
+    async function tryExportMp4WebCodecs(res, cancelToken) {
+      if (
+        typeof VideoEncoder === "undefined" ||
+        typeof AudioEncoder === "undefined" ||
+        typeof VideoFrame === "undefined" ||
+        typeof AudioData === "undefined" ||
+        !window.BelugaMP4Muxer
+      ) {
+        return false;
+      }
+
+      const fps = 30;
+      const expCanvas = document.createElement("canvas");
+      renderStackCanvas(expCanvas, 1280, 0);
+      const W = expCanvas.width;
+      const H = expCanvas.height;
+
+      // Probe best supported VideoEncoder codec for MP4 (prefer H.264, then VP9-in-MP4)
+      const videoCandidates = [
+        { mux: "avc1", cfg: { codec: "avc1.640028", width: W, height: H, bitrate: 5_000_000, framerate: fps, avc: { format: "avc" } } },
+        { mux: "avc1", cfg: { codec: "avc1.4d0028", width: W, height: H, bitrate: 5_000_000, framerate: fps, avc: { format: "avc" } } },
+        { mux: "avc1", cfg: { codec: "avc1.420028", width: W, height: H, bitrate: 5_000_000, framerate: fps, avc: { format: "avc" } } },
+        { mux: "avc1", cfg: { codec: "avc1.42001f", width: W, height: H, bitrate: 5_000_000, framerate: fps } },
+        { mux: "vp09", cfg: { codec: "vp09.00.31.08", width: W, height: H, bitrate: 5_000_000, framerate: fps } },
+      ];
+      let chosenV = null;
+      for (const vc of videoCandidates) {
+        try {
+          const sup = await VideoEncoder.isConfigSupported(vc.cfg);
+          if (sup && sup.supported) { chosenV = vc; break; }
+        } catch (_) {}
+      }
+      if (!chosenV) return false;
+
+      // Probe best supported AudioEncoder codec for MP4 (prefer AAC-LC, then Opus-in-MP4)
+      const audioCandidates = [
+        { mux: "mp4a", sr: res.sr, frameSz: 1024, cfg: { codec: "mp4a.40.2", sampleRate: res.sr, numberOfChannels: 2, bitrate: 192_000 } },
+        { mux: "mp4a", sr: 48000,  frameSz: 1024, cfg: { codec: "mp4a.40.2", sampleRate: 48000,  numberOfChannels: 2, bitrate: 192_000 } },
+        { mux: "Opus", sr: 48000,  frameSz: 960,  cfg: { codec: "opus",      sampleRate: 48000,  numberOfChannels: 2, bitrate: 160_000 } },
+      ];
+      let chosenA = null;
+      for (const ac of audioCandidates) {
+        try {
+          const sup = await AudioEncoder.isConfigSupported(ac.cfg);
+          if (sup && sup.supported) { chosenA = ac; break; }
+        } catch (_) {}
+      }
+      if (!chosenA) return false;
+
+      const recRate = state.tapeSpeed || 1.0;
+      const vidDur = res.duration / recRate;
+      const totalFrames = Math.max(1, Math.ceil(vidDur * fps));
+
+      const muxer = new window.BelugaMP4Muxer.MP4Muxer({
+        width: W, height: H, fps,
+        videoCodec: chosenV.mux,
+        audioCodec: chosenA.mux,
+        audioSampleRate: chosenA.sr,
+        audioChannels: 2,
+      });
+
+      let encError = null;
+      const vEnc = new VideoEncoder({
+        output: (chunk, meta) => {
+          const buf = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(buf);
+          const desc = meta && meta.decoderConfig && meta.decoderConfig.description ? meta.decoderConfig.description : null;
+          muxer.addVideoChunk(buf, chunk.timestamp, chunk.duration || Math.round(1e6 / fps), chunk.type === "key", desc);
+        },
+        error: (e) => { encError = e; },
+      });
+      vEnc.configure(chosenV.cfg);
+
+      const aEnc = new AudioEncoder({
+        output: (chunk, meta) => {
+          const buf = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(buf);
+          const desc = meta && meta.decoderConfig && meta.decoderConfig.description ? meta.decoderConfig.description : null;
+          muxer.addAudioChunk(buf, chunk.timestamp, chunk.duration || 0, desc);
+        },
+        error: (e) => { encError = e; },
+      });
+      aEnc.configure(chosenA.cfg);
+
+      // 1. Encode stereo-mixed rendered audio offline
+      setStatus(`Encoding MP4 audio (${chosenA.mux})…`);
+      await yieldUI();
+      const { outL, outR, nOut } = mixRenderedStereo(res, chosenA.sr, recRate);
+      const block = chosenA.frameSz;
+      for (let off = 0; off < nOut; off += block) {
+        if (cancelToken.cancelled || encError) break;
+        const n = Math.min(block, nOut - off);
+        const planar = new Float32Array(n * 2);
+        planar.set(outL.subarray(off, off + n), 0);
+        planar.set(outR.subarray(off, off + n), n);
+        const tsUs = Math.round((off / chosenA.sr) * 1e6);
+        const ad = new AudioData({
+          format: "f32-planar",
+          sampleRate: chosenA.sr,
+          numberOfFrames: n,
+          numberOfChannels: 2,
+          timestamp: tsUs,
+          data: planar,
+        });
+        aEnc.encode(ad);
+        ad.close();
+        if (aEnc.encodeQueueSize > 32) await yieldUI();
+      }
+      if (!cancelToken.cancelled && !encError) await aEnc.flush();
+      try { aEnc.close(); } catch (_) {}
+
+      // 2. Render & encode video frames faster-than-real-time with moving playhead
+      const frameDurUs = Math.round(1e6 / fps);
+      for (let f = 0; f < totalFrames; f++) {
+        if (cancelToken.cancelled || encError) break;
+        const tVid = f / fps;
+        const scoreT = Math.min(res.duration, tVid * recRate);
+        renderStackCanvas(expCanvas, 1280, scoreT);
+        const vf = new VideoFrame(expCanvas, {
+          timestamp: Math.round(tVid * 1e6),
+          duration: frameDurUs,
+        });
+        vEnc.encode(vf, { keyFrame: f % (fps * 2) === 0 });
+        vf.close();
+
+        if (f % 5 === 0 || f === totalFrames - 1) {
+          const pct = Math.round(((f + 1) / totalFrames) * 100);
+          state.cursorTime = scoreT;
+          updateTimecode(scoreT, res.duration);
+          renderStackCanvas();
+          setStatus(`Encoding MP4 (${chosenV.mux}/${chosenA.mux})… ${pct}% (${f + 1}/${totalFrames} frames)`);
+          while (vEnc.encodeQueueSize > 8 && !cancelToken.cancelled && !encError) await yieldUI();
+          await yieldUI();
+        }
+      }
+
+      if (cancelToken.cancelled) {
+        try { vEnc.close(); } catch (_) {}
+        setStatus("MP4 export cancelled.");
+        return true;
+      }
+      if (encError) {
+        try { vEnc.close(); } catch (_) {}
+        console.warn("WebCodecs MP4 failed, falling back to MediaRecorder:", encError);
+        return false;
+      }
+
+      await vEnc.flush();
+      try { vEnc.close(); } catch (_) {}
+
+      const mp4Bytes = muxer.finalize();
+      const base = (state.sourceLabel || "beluga").replace(/\.[^.]+$/, "");
+      downloadBlob(new Blob([mp4Bytes], { type: "video/mp4" }), `${base}_beluga.mp4`);
+      setStatus(`Exported MP4 (${base}_beluga.mp4 — ${(mp4Bytes.byteLength / 1048576).toFixed(2)} MB, ${chosenV.mux}/${chosenA.mux}).`);
+      return true;
+    }
+
+    // Export MP4 button: tries fast offline WebCodecs MP4 first, falls back to MediaRecorder!
     let activeVideoRec = null;
-    $("btnExportVideo").addEventListener("click", () => {
+    $("btnExportVideo").addEventListener("click", async () => {
       if (activeVideoRec) {
         activeVideoRec.cancel();
         return;
       }
       if (!state.synthResult) return;
+
+      stopPlayback();
+      const res = state.synthResult;
+      const cancelToken = { cancelled: false };
+      activeVideoRec = { cancel: () => { cancelToken.cancelled = true; } };
+      $("btnExportVideo").textContent = "Cancel Export";
+      $("btnSynthesize").disabled = true;
+
+      try {
+        const handled = await tryExportMp4WebCodecs(res, cancelToken);
+        if (handled) {
+          activeVideoRec = null;
+          $("btnExportVideo").textContent = "Export MP4";
+          $("btnSynthesize").disabled = false;
+          return;
+        }
+      } catch (err) {
+        console.warn("WebCodecs MP4 path error, falling back to MediaRecorder:", err);
+      }
+
+      // Tier 2 Fallback: real-time MediaRecorder (MP4 if supported, else WebM)
       if (typeof MediaRecorder === "undefined" || !HTMLCanvasElement.prototype.captureStream) {
-        setStatus("Video export requires MediaRecorder + canvas.captureStream (try Chrome/Firefox/Edge or beluga.py --video).");
+        activeVideoRec = null;
+        $("btnExportVideo").textContent = "Export MP4";
+        $("btnSynthesize").disabled = false;
+        setStatus("Video export requires WebCodecs or MediaRecorder (try Chrome/Firefox/Edge or beluga.py --video).");
         return;
       }
 
-      stopPlayback();
       ensureAudioContext();
-      const res = state.synthResult;
       const { channels, sr, duration, activeIndices, isAmbisonics } = res;
       const anySolo = activeIndices.some((idx) => state.mixer[idx].solo);
 
@@ -2562,7 +2807,7 @@
         try { recMaster.disconnect(); recLimiter.disconnect(); } catch (_) {}
         combined.getTracks().forEach((tr) => tr.stop());
         activeVideoRec = null;
-        $("btnExportVideo").textContent = "Export Video";
+        $("btnExportVideo").textContent = "Export MP4";
         $("btnSynthesize").disabled = false;
       };
 
@@ -2588,8 +2833,6 @@
         },
       };
 
-      $("btnExportVideo").textContent = "Cancel Video";
-      $("btnSynthesize").disabled = true;
       const t0 = state.audioCtx.currentTime + 0.05;
       recorder.start(250);
       for (const s of recSources) s.start(t0, 0);
@@ -2599,7 +2842,6 @@
         const wallElapsed = Math.max(0, state.audioCtx.currentTime - t0);
         const scoreT = Math.min(duration, wallElapsed * recRate);
         renderStackCanvas(expCanvas, 1280, scoreT);
-        // Mirror playhead live on the visible stacked view during export
         state.cursorTime = scoreT;
         updateTimecode(scoreT, duration);
         renderStackCanvas();

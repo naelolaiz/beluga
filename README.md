@@ -67,6 +67,11 @@ Includes three 1-click demos: **Caryevschi Paraboloides 1**, **4-Ch Colors (`blu
 
 ### 2. Python Qt Desktop App
 ```bash
+# Recommended with uv:
+uv sync
+uv run beluga-qt
+
+# Or with pip:
 pip install -r requirements.txt
 python3 beluga_qt.py
 ```
@@ -132,11 +137,13 @@ beluga/
 │   ├── index.html
 │   ├── style.css
 │   ├── dsp.js             # Pure JS Radix-2 FFT/IFFT, Griffin-Lim, NNLS unmixing, WAV encoder
+│   ├── mp4mux.js          # Zero-dependency ISO-BMFF (+faststart) MP4 muxer for WebCodecs export
 │   ├── app.js             # Web Audio multi-channel player, drawing tools & stacked canvas UI
 │   └── screenshots/       # Verified app screenshots
 ├── examples/
 │   ├── AR-BeUNQ_FFVR-ITDT-67_clean.pdf   # Clean vector reconstruction of Caryevschi's score
 │   └── ambisonics_bformat_orbit.svg      # First-Order Ambisonics B-Format 3D orbit demo
+├── pyproject.toml         # uv / PEP 621 project metadata & console scripts (beluga, beluga-qt)
 ├── requirements.txt
 ├── LICENSE
 └── README.md

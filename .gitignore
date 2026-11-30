@@ -4,12 +4,15 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+uv.lock
 
-# Generated audio & preview renders
+# Generated audio, video & preview renders
 *.wav
 *.flac
 *.mp3
 *.ogg
+*.mp4
+*.webm
 *_spectrogram.png
 *_canvas.png
 
