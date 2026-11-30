@@ -711,6 +711,200 @@ def apply_spectral_timbre(
     return out
 
 
+def _map_signed_field_to_stft(
+    signed_2d: np.ndarray,
+    weight_2d: np.ndarray,
+    sr: int,
+    n_fft: int,
+    hop: int,
+    duration: float,
+    scale: str,
+    fmin: float,
+    fmax: float,
+    freq_shift_hz: float = 0.0,
+) -> np.ndarray:
+    """
+    Map a signed spatial direction field d(y, x) in [-1, 1] (weighted by omni energy w(y, x))
+    onto the exact linear STFT grid (n_fft // 2 + 1, n_frames) in [-1, 1].
+    """
+    H, W = signed_2d.shape
+    n_samples = int(round(duration * sr))
+    n_frames = max(2, int(math.ceil(n_samples / hop)) + 1)
+    n_bins = n_fft // 2 + 1
+
+    # Resample numerator (d * w) and denominator (w) along time axis
+    num_im = Image.fromarray((signed_2d * weight_2d).astype(np.float32), mode="F")
+    den_im = Image.fromarray(weight_2d.astype(np.float32), mode="F")
+    rmode = Image.Resampling.BOX if n_frames < W else Image.Resampling.BILINEAR
+    num_t = np.asarray(num_im.resize((n_frames, H), resample=rmode), dtype=np.float64)
+    den_t = np.asarray(den_im.resize((n_frames, H), resample=rmode), dtype=np.float64)
+
+    freqs = np.linspace(0.0, sr / 2.0, n_bins)
+    df = freqs[1] - freqs[0]
+    nyquist = sr / 2.0
+    fmin_c = max(0.0 if scale == "linear" else 1.0, fmin)
+    fmax_c = min(nyquist, fmax)
+
+    def freq_to_row(f: float) -> float:
+        if scale == "linear":
+            u = (f - fmin_c) / (fmax_c - fmin_c)
+        else:
+            u = (math.log(max(f, 1e-6)) - math.log(fmin_c)) / (math.log(fmax_c) - math.log(fmin_c))
+        return (1.0 - u) * (H - 1)
+
+    dir_stft = np.zeros((n_bins, n_frames), dtype=np.float64)
+    for k in range(1, n_bins):
+        fk = freqs[k]
+        f_eval = fk - freq_shift_hz
+        if f_eval < fmin_c - 0.5 * df or f_eval > fmax_c + 0.5 * df:
+            continue
+        f_lo = max(fmin_c, f_eval - 0.5 * df)
+        f_hi = min(fmax_c, f_eval + 0.5 * df)
+        r_top = float(np.clip(freq_to_row(f_hi), 0.0, H - 1.0))
+        r_bot = float(np.clip(freq_to_row(f_lo), 0.0, H - 1.0))
+        if r_bot - r_top < 1.0:
+            r_mid = 0.5 * (r_top + r_bot)
+            r0 = int(math.floor(r_mid))
+            r1 = min(H - 1, r0 + 1)
+            fr = r_mid - r0
+            n_val = (1.0 - fr) * num_t[r0] + fr * num_t[r1]
+            d_val = (1.0 - fr) * den_t[r0] + fr * den_t[r1]
+        else:
+            i0 = int(math.floor(r_top))
+            i1 = min(H, int(math.ceil(r_bot)) + 1)
+            n_val = np.sum(num_t[i0:i1], axis=0)
+            d_val = np.sum(den_t[i0:i1], axis=0)
+        dir_stft[k] = np.clip(n_val / np.maximum(d_val, 1e-8), -1.0, 1.0)
+    return dir_stft
+
+
+def synthesize_ambisonics_bformat(
+    rgba: np.ndarray,
+    sr: int,
+    n_fft: int,
+    hop: int,
+    duration: float,
+    scale: str,
+    fmin_hz: float,
+    fmax_hz: float,
+    phase_mode: str = "griffin-lim",
+    n_iter: int = 24,
+    timbre: str = "pure",
+    spectral_tilt: float = 0.0,
+    threshold: float = 0.0,
+    gamma: float = 1.0,
+    blur_px: float = 0.0,
+    equal_loudness: bool = True,
+    pitch_scale: float = 1.0,
+    pitch_anchor: str = "center",
+    freq_shift_hz: float = 0.0,
+    reverse_time: bool = False,
+    invert_pitch: bool = False,
+    time_shift: float = 0.0,
+    shear: float = 0.0,
+) -> Tuple[np.ndarray, List[str], List[np.ndarray]]:
+    """
+    Phase-coherent First-Order Ambisonics B-Format (FuMa: W, X, Y, Z) synthesis from RGBA:
+      - Alpha (A) = W (Omnidirectional sound pressure, -3 dB FuMa convention: W = s / sqrt(2))
+      - Red   (R) = X = 2*R - 1  (Front +1, Back -1)
+      - Green (G) = Y = 2*G - 1  (Left  +1, Right -1)
+      - Blue  (B) = Z = 2*B - 1  (Up    +1, Down -1)
+    Phase is reconstructed ONCE on the omni channel W via Griffin-Lim, then exact signed
+    spatial weights (D_X, D_Y, D_Z) modulate the complex spectrum S_W so all 4 channels
+    maintain exact 0°/180° phase coherence for clean spatial decoding.
+    """
+    alpha = np.clip(rgba[..., 3].astype(np.float64), 0.0, 1.0)
+    # Use Alpha directly as W when canvas has transparency; if 100% opaque,
+    # automatically calculate W from color contrast against canvas background!
+    if float(np.mean(alpha < 0.98)) >= 0.01:
+        w_raw = alpha
+    else:
+        bg_rgb = np.median(rgba[::4, ::4, :3].reshape(-1, 3), axis=0)
+        dist = np.linalg.norm(rgba[..., :3].astype(np.float64) - bg_rgb[None, None, :], axis=-1)
+        w_raw = np.clip(dist * 2.0, 0.0, 1.0)
+
+    if threshold > 0.0:
+        w_proc = np.clip((w_raw - threshold) / max(1.0 - threshold, 1e-6), 0.0, 1.0)
+    else:
+        w_proc = w_raw.copy()
+    if gamma != 1.0:
+        w_proc = w_proc ** gamma
+    if blur_px > 0.0:
+        w_proc = gaussian_filter(w_proc, sigma=blur_px)
+
+    # Signed spatial unit vectors from RGB centered at 0.5
+    # Snap 8-bit neutral midpoint (#7f / #80 -> +-0.0039) to exact 0.0 for zero dipole crosstalk!
+    dx = 2.0 * rgba[..., 0].astype(np.float64) - 1.0
+    dy = 2.0 * rgba[..., 1].astype(np.float64) - 1.0
+    dz = 2.0 * rgba[..., 2].astype(np.float64) - 1.0
+    dx[np.abs(dx) < 0.006] = 0.0
+    dy[np.abs(dy) < 0.006] = 0.0
+    dz[np.abs(dz) < 0.006] = 0.0
+    rad = np.sqrt(dx * dx + dy * dy + dz * dz)
+    over = rad > 1.0
+    if np.any(over):
+        dx[over] /= rad[over]
+        dy[over] /= rad[over]
+        dz[over] /= rad[over]
+
+    # Apply matching 2D score transformations to W and spatial vectors
+    w_tx = apply_2d_score_transform(
+        w_proc, pitch_scale=pitch_scale, pitch_anchor=pitch_anchor,
+        reverse_time=reverse_time, invert_pitch=invert_pitch, time_shift=time_shift, shear=shear, cval=0.0,
+    )
+    dx_tx = apply_2d_score_transform(
+        dx, pitch_scale=pitch_scale, pitch_anchor=pitch_anchor,
+        reverse_time=reverse_time, invert_pitch=invert_pitch, time_shift=time_shift, shear=shear, cval=0.0,
+    )
+    dy_tx = apply_2d_score_transform(
+        dy, pitch_scale=pitch_scale, pitch_anchor=pitch_anchor,
+        reverse_time=reverse_time, invert_pitch=invert_pitch, time_shift=time_shift, shear=shear, cval=0.0,
+    )
+    dz_tx = apply_2d_score_transform(
+        dz, pitch_scale=pitch_scale, pitch_anchor=pitch_anchor,
+        reverse_time=reverse_time, invert_pitch=invert_pitch, time_shift=time_shift, shear=shear, cval=0.0,
+    )
+
+    # 1. Compute omni STFT magnitude M_W and reconstruct phase ONCE
+    mag_w = map_image_to_stft_mag(
+        w_raw, sr=sr, n_fft=n_fft, hop=hop, duration=duration,
+        scale=scale, fmin=fmin_hz, fmax=fmax_hz,
+        threshold=threshold, gamma=gamma, blur_px=blur_px,
+        equal_loudness=equal_loudness,
+        pitch_scale=pitch_scale, pitch_anchor=pitch_anchor,
+        freq_shift_hz=freq_shift_hz, reverse_time=reverse_time,
+        invert_pitch=invert_pitch, time_shift=time_shift, shear=shear,
+    )
+    mag_w = apply_spectral_timbre(mag_w, timbre=timbre, spectral_tilt_db_per_oct=spectral_tilt, sr=sr)
+
+    n_samples = int(round(duration * sr))
+    eff_phase = "random" if timbre == "noise" else phase_mode
+    eff_iters = 0 if timbre == "noise" else n_iter
+    w_mono = griffin_lim_istft(mag_w, sr=sr, n_fft=n_fft, hop=hop, n_samples=n_samples,
+                               phase_mode=eff_phase, n_iter=eff_iters, seed=100)
+
+    # Extract coherent complex STFT of reconstructed W
+    noverlap = n_fft - hop
+    _, _, S_w = stft(w_mono, fs=sr, window="hann", nperseg=n_fft, noverlap=noverlap, nfft=n_fft)
+    S_w = _match_shape(S_w, mag_w.shape)
+
+    # 2. Map signed spatial directions onto STFT grid
+    D_x = _map_signed_field_to_stft(dx_tx, w_tx, sr, n_fft, hop, duration, scale, fmin_hz, fmax_hz, freq_shift_hz)
+    D_y = _map_signed_field_to_stft(dy_tx, w_tx, sr, n_fft, hop, duration, scale, fmin_hz, fmax_hz, freq_shift_hz)
+    D_z = _map_signed_field_to_stft(dz_tx, w_tx, sr, n_fft, hop, duration, scale, fmin_hz, fmax_hz, freq_shift_hz)
+
+    # 3. Synthesize phase-coherent FuMa B-Format [W, X, Y, Z]
+    audio = np.zeros((n_samples, 4), dtype=np.float64)
+    audio[:, 0] = w_mono * (1.0 / math.sqrt(2.0))  # W (FuMa -3 dB omni)
+    for idx, D in enumerate((D_x, D_y, D_z), start=1):
+        _, sig = istft(S_w * D, fs=sr, window="hann", nperseg=n_fft, noverlap=noverlap, nfft=n_fft)
+        audio[:, idx] = _fit_length(sig, n_samples)
+
+    labels = ["W (Omni / Alpha)", "X (Front-Back / R)", "Y (Left-Right / G)", "Z (Up-Down / B)"]
+    maps = [w_raw, np.abs(dx) * w_raw, np.abs(dy) * w_raw, np.abs(dz) * w_raw]
+    return audio, labels, maps
+
+
 def griffin_lim_istft(
     mag: np.ndarray,
     sr: int,
@@ -838,7 +1032,8 @@ def plot_audio_spectrogram(
 
     for ch in range(n_ch):
         sig = audio[:, ch]
-        freqs, times, Zxx = stft(sig, fs=sr, window="hann", nperseg=n_fft, noverlap=n_fft - hop, nfft=n_fft)
+        disp_hop = min(hop, max(256, len(sig) // 240))
+        freqs, times, Zxx = stft(sig, fs=sr, window="hann", nperseg=n_fft, noverlap=n_fft - disp_hop, nfft=n_fft)
         mag_db = 20.0 * np.log10(np.abs(Zxx) + 1e-10)
         vmax = float(np.max(mag_db)) if np.max(np.abs(sig)) > 1e-10 else 0.0
         vmin = vmax - 60.0
@@ -968,38 +1163,53 @@ def synthesize_image_to_audio(
     rgba = load_input_image(in_path, dpi=dpi, svg_width=svg_width, pdf_page=pdf_page, crop=crop)
     print(f"      Image size: {rgba.shape[1]}x{rgba.shape[0]} RGBA")
 
-    print(f"[2/4] Extracting {len(ch_list)} channel(s): {', '.join(ch_list)} (mode={color_mode}, polarity={polarity}) ...")
-    maps, labels, bg_rgb, is_dark = extract_channel_maps(
-        rgba, ch_list, polarity=polarity, bg_spec=bg,
-        color_mode=color_mode, color_sharpness=color_sharpness,
-    )
-    print(f"      Background RGB: ({bg_rgb[0]:.2f}, {bg_rgb[1]:.2f}, {bg_rgb[2]:.2f}) | dark-on-light={is_dark}")
-
     eff_duration = max(0.1, duration * max(0.1, time_scale))
     n_samples = int(round(eff_duration * sr))
-    n_ch = len(maps)
-    audio = np.zeros((n_samples, n_ch), dtype=np.float64)
 
-    print(f"[3/4] Synthesizing via IFFT (scale={scale}, {fmin_hz:.2f}–{fmax_hz:.2f} Hz, dur={eff_duration:.2f}s, "
-          f"timbre={timbre}, n_fft={n_fft}, hop={hop}, phase={eff_phase}, iters={eff_iters}) ...")
-    for c in range(n_ch):
-        m_max = float(np.max(maps[c]))
-        m_mean = float(np.mean(maps[c]))
-        print(f"      Ch {c + 1} [{labels[c]}]: map max={m_max:.3f}, mean={m_mean:.4f}")
-        mag = map_image_to_stft_mag(
-            maps[c], sr=sr, n_fft=n_fft, hop=hop, duration=eff_duration,
-            scale=scale, fmin=fmin_hz, fmax=fmax_hz,
-            threshold=threshold, gamma=gamma, blur_px=blur_px,
-            equal_loudness=equal_loudness,
-            pitch_scale=pitch_scale, pitch_anchor=pitch_anchor,
-            freq_shift_hz=freq_shift_hz, reverse_time=reverse_time,
-            invert_pitch=invert_pitch, time_shift=time_shift, shear=shear,
+    if color_mode == "ambisonics":
+        print(f"[2/4] Ambisonics B-Format (FuMa: W=Alpha, X=R, Y=G, Z=B) ...")
+        print(f"[3/4] Synthesizing phase-coherent FOA via IFFT (scale={scale}, {fmin_hz:.2f}–{fmax_hz:.2f} Hz, dur={eff_duration:.2f}s) ...")
+        audio, labels, maps = synthesize_ambisonics_bformat(
+            rgba, sr=sr, n_fft=n_fft, hop=hop, duration=eff_duration,
+            scale=scale, fmin_hz=fmin_hz, fmax_hz=fmax_hz,
+            phase_mode=eff_phase, n_iter=eff_iters, timbre=timbre, spectral_tilt=spectral_tilt,
+            threshold=threshold, gamma=gamma, blur_px=blur_px, equal_loudness=equal_loudness,
+            pitch_scale=pitch_scale, pitch_anchor=pitch_anchor, freq_shift_hz=freq_shift_hz,
+            reverse_time=reverse_time, invert_pitch=invert_pitch, time_shift=time_shift, shear=shear,
         )
-        mag = apply_spectral_timbre(mag, timbre=timbre, spectral_tilt_db_per_oct=spectral_tilt, sr=sr)
-        audio[:, c] = griffin_lim_istft(
-            mag, sr=sr, n_fft=n_fft, hop=hop, n_samples=n_samples,
-            phase_mode=eff_phase, n_iter=eff_iters, seed=100 + c,
+        n_ch = 4
+        normalize_mode = "global"  # preserve exact W:X:Y:Z spatial ratios!
+    else:
+        print(f"[2/4] Extracting {len(ch_list)} channel(s): {', '.join(ch_list)} (mode={color_mode}, polarity={polarity}) ...")
+        maps, labels, bg_rgb, is_dark = extract_channel_maps(
+            rgba, ch_list, polarity=polarity, bg_spec=bg,
+            color_mode=color_mode, color_sharpness=color_sharpness,
         )
+        print(f"      Background RGB: ({bg_rgb[0]:.2f}, {bg_rgb[1]:.2f}, {bg_rgb[2]:.2f}) | dark-on-light={is_dark}")
+
+        n_ch = len(maps)
+        audio = np.zeros((n_samples, n_ch), dtype=np.float64)
+
+        print(f"[3/4] Synthesizing via IFFT (scale={scale}, {fmin_hz:.2f}–{fmax_hz:.2f} Hz, dur={eff_duration:.2f}s, "
+              f"timbre={timbre}, n_fft={n_fft}, hop={hop}, phase={eff_phase}, iters={eff_iters}) ...")
+        for c in range(n_ch):
+            m_max = float(np.max(maps[c]))
+            m_mean = float(np.mean(maps[c]))
+            print(f"      Ch {c + 1} [{labels[c]}]: map max={m_max:.3f}, mean={m_mean:.4f}")
+            mag = map_image_to_stft_mag(
+                maps[c], sr=sr, n_fft=n_fft, hop=hop, duration=eff_duration,
+                scale=scale, fmin=fmin_hz, fmax=fmax_hz,
+                threshold=threshold, gamma=gamma, blur_px=blur_px,
+                equal_loudness=equal_loudness,
+                pitch_scale=pitch_scale, pitch_anchor=pitch_anchor,
+                freq_shift_hz=freq_shift_hz, reverse_time=reverse_time,
+                invert_pitch=invert_pitch, time_shift=time_shift, shear=shear,
+            )
+            mag = apply_spectral_timbre(mag, timbre=timbre, spectral_tilt_db_per_oct=spectral_tilt, sr=sr)
+            audio[:, c] = griffin_lim_istft(
+                mag, sr=sr, n_fft=n_fft, hop=hop, n_samples=n_samples,
+                phase_mode=eff_phase, n_iter=eff_iters, seed=100 + c,
+            )
 
     # Normalize audio cleanly
     target_peak = 10.0 ** (peak_db / 20.0)
@@ -1083,9 +1293,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Comma-separated list of color/alpha selectors for output audio channels (1 to 4+ channels). "
                         "Examples: 'luma', 'red,blue', 'blue,yellow,red,alpha', '#0055ff,#ffcc00,#ee2222,alpha', 'r,g,b,a'. "
                         "Default: luma")
-    p.add_argument("--color-mode", choices=["unmix", "raw"], default="unmix",
-                   help="'unmix' separates colored inks cleanly from background (recommended); "
-                        "'raw' reads literal RGB/RGBA channels directly. Default: unmix")
+    p.add_argument("--color-mode", choices=["unmix", "raw", "ambisonics"], default="unmix",
+                   help="'unmix' separates colored inks cleanly; 'raw' reads literal RGBA channels; "
+                        "'ambisonics' synthesizes phase-coherent FOA B-Format (W=Alpha, X=R, Y=G, Z=B). Default: unmix")
     p.add_argument("--polarity", choices=["auto", "dark", "light"], default="auto",
                    help="'dark' for dark lines on bright paper (scores), 'light' for bright traces on dark background, "
                         "'auto' to detect automatically. Default: auto")

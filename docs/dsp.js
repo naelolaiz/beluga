@@ -933,16 +933,223 @@
   }
 
   // -------------------------------------------------------------------------
+  // Phase-Coherent First-Order Ambisonics B-Format (FuMa: W=Alpha, X=R, Y=G, Z=B)
+  // -------------------------------------------------------------------------
+  function mapSignedFieldToStft(signed2d, weight2d, W, H, opts) {
+    const { sr, nFft, hop, duration, timeScale = 1.0, scale, fminHz, fmaxHz, freqShiftHz = 0.0 } = opts;
+    const effDur = Math.max(0.1, duration * Math.max(0.1, timeScale));
+    const nSamples = Math.round(effDur * sr);
+    const nFrames = Math.max(2, Math.ceil(nSamples / hop) + 1);
+    const nBins = (nFft >> 1) + 1;
+
+    const numT = new Float32Array(H * nFrames);
+    const denT = new Float32Array(H * nFrames);
+    const ratioX = W / nFrames;
+    for (let y = 0; y < H; y++) {
+      const sRow = y * W;
+      const dRow = y * nFrames;
+      if (ratioX >= 1.0) {
+        for (let f = 0; f < nFrames; f++) {
+          const x0 = Math.floor(f * ratioX);
+          const x1 = Math.min(W, Math.max(x0 + 1, Math.ceil((f + 1) * ratioX)));
+          let sn = 0, sd = 0;
+          for (let x = x0; x < x1; x++) {
+            const wv = weight2d[sRow + x];
+            sn += signed2d[sRow + x] * wv;
+            sd += wv;
+          }
+          const inv = 1 / (x1 - x0);
+          numT[dRow + f] = sn * inv;
+          denT[dRow + f] = sd * inv;
+        }
+      } else {
+        for (let f = 0; f < nFrames; f++) {
+          const xf = (f / Math.max(nFrames - 1, 1)) * (W - 1);
+          const x0 = Math.floor(xf);
+          const x1 = Math.min(W - 1, x0 + 1);
+          const fr = xf - x0;
+          const w0 = weight2d[sRow + x0], w1 = weight2d[sRow + x1];
+          numT[dRow + f] = (1 - fr) * signed2d[sRow + x0] * w0 + fr * signed2d[sRow + x1] * w1;
+          denT[dRow + f] = (1 - fr) * w0 + fr * w1;
+        }
+      }
+    }
+
+    const df = sr / nFft;
+    const fLo = Math.max(scale === "linear" ? 0 : 1, fminHz);
+    const fHi = Math.min(sr * 0.5, fmaxHz);
+    const logLo = Math.log(Math.max(fLo, 1e-6));
+    const logSpan = Math.log(Math.max(fHi, 1e-6)) - logLo;
+    const freqToRow = (f) => {
+      const u = scale === "linear" ? (f - fLo) / (fHi - fLo) : (Math.log(Math.max(f, 1e-6)) - logLo) / logSpan;
+      return Math.max(0, Math.min(H - 1, (1 - u) * (H - 1)));
+    };
+
+    const dirStft = new Float32Array(nFrames * nBins);
+    for (let k = 1; k < nBins; k++) {
+      const fEval = k * df - freqShiftHz;
+      if (fEval < fLo - 0.5 * df || fEval > fHi + 0.5 * df) continue;
+      const rTop = freqToRow(Math.min(fHi, fEval + 0.5 * df));
+      const rBot = freqToRow(Math.max(fLo, fEval - 0.5 * df));
+      if (rBot - rTop < 1.0) {
+        const rMid = 0.5 * (rTop + rBot);
+        const r0 = Math.floor(rMid);
+        const r1 = Math.min(H - 1, r0 + 1);
+        const fr = rMid - r0;
+        const o0 = r0 * nFrames, o1 = r1 * nFrames;
+        for (let t = 0; t < nFrames; t++) {
+          const nv = (1 - fr) * numT[o0 + t] + fr * numT[o1 + t];
+          const dv = (1 - fr) * denT[o0 + t] + fr * denT[o1 + t];
+          dirStft[t * nBins + k] = Math.max(-1, Math.min(1, nv / Math.max(dv, 1e-8)));
+        }
+      } else {
+        const i0 = Math.floor(rTop), i1 = Math.min(H, Math.ceil(rBot) + 1);
+        for (let t = 0; t < nFrames; t++) {
+          let nv = 0, dv = 0;
+          for (let r = i0; r < i1; r++) {
+            nv += numT[r * nFrames + t];
+            dv += denT[r * nFrames + t];
+          }
+          dirStft[t * nBins + k] = Math.max(-1, Math.min(1, nv / Math.max(dv, 1e-8)));
+        }
+      }
+    }
+    return dirStft;
+  }
+
+  function synthesizeAmbisonicsBFormat(rgbaU8, W, H, opts) {
+    const {
+      sr, nFft, hop, duration, timeScale = 1.0, scale, fminHz, fmaxHz,
+      threshold = 0, gamma = 1, blurPx = 0, equalLoudness = true,
+      timbre = "pure", spectralTilt = 0, phase = "griffin-lim", iters = 18,
+      pitchScale = 1.0, pitchAnchor = "center", freqShiftHz = 0.0,
+      reverseTime = false, invertPitch = false, timeShift = 0.0, shear = 0.0,
+    } = opts;
+
+    const nPx = W * H;
+    const wRaw = new Float32Array(nPx);
+    const wProc = new Float32Array(nPx);
+    const dx = new Float32Array(nPx);
+    const dy = new Float32Array(nPx);
+    const dz = new Float32Array(nPx);
+    const denom = Math.max(1 - threshold, 1e-6);
+
+    // Check if image has transparency: if yes, Alpha = W directly; if 100% opaque,
+    // auto-calculate W from color contrast against canvas background!
+    let transparentCount = 0;
+    for (let i = 0; i < nPx; i++) {
+      if (rgbaU8[i * 4 + 3] < 250) transparentCount++;
+    }
+    const useAlphaAsW = transparentCount >= Math.max(1, Math.floor(nPx * 0.01));
+
+    let bgR = 0.5, bgG = 0.5, bgB = 0.5;
+    if (!useAlphaAsW) {
+      const srArr = [], sgArr = [], sbArr = [];
+      const stride = Math.max(1, Math.floor(nPx / 4096));
+      for (let i = 0; i < nPx; i += stride) {
+        srArr.push(rgbaU8[i * 4 + 0] / 255);
+        sgArr.push(rgbaU8[i * 4 + 1] / 255);
+        sbArr.push(rgbaU8[i * 4 + 2] / 255);
+      }
+      srArr.sort((a, b) => a - b);
+      sgArr.sort((a, b) => a - b);
+      sbArr.sort((a, b) => a - b);
+      const mid = srArr.length >> 1;
+      bgR = srArr[mid]; bgG = sgArr[mid]; bgB = sbArr[mid];
+    }
+
+    for (let i = 0; i < nPx; i++) {
+      const r01 = rgbaU8[i * 4 + 0] / 255;
+      const g01 = rgbaU8[i * 4 + 1] / 255;
+      const b01 = rgbaU8[i * 4 + 2] / 255;
+      const a = useAlphaAsW
+        ? (rgbaU8[i * 4 + 3] / 255)
+        : Math.min(1.0, Math.hypot(r01 - bgR, g01 - bgG, b01 - bgB) * 2.0);
+      wRaw[i] = a;
+      let wp = threshold > 0 ? Math.max(0, Math.min(1, (a - threshold) / denom)) : a;
+      if (gamma !== 1.0 && wp > 0) wp = Math.pow(wp, gamma);
+      wProc[i] = wp;
+
+      let vx = 2 * r01 - 1;
+      let vy = 2 * g01 - 1;
+      let vz = 2 * b01 - 1;
+      // Snap 8-bit neutral midpoint (#7f / #80 -> +-0.0039) to exact 0.0 for zero dipole crosstalk!
+      if (Math.abs(vx) < 0.006) vx = 0;
+      if (Math.abs(vy) < 0.006) vy = 0;
+      if (Math.abs(vz) < 0.006) vz = 0;
+      const r = Math.hypot(vx, vy, vz);
+      if (r > 1.0) { vx /= r; vy /= r; vz /= r; }
+      dx[i] = vx; dy[i] = vy; dz[i] = vz;
+    }
+
+    const wBlur = blurPx > 0 ? blur2D(wProc, W, H, blurPx) : wProc;
+    const txOpts = { pitchScale, pitchAnchor, reverseTime, invertPitch, timeShift, shear };
+    const wTx = apply2dScoreTransform(wBlur, W, H, txOpts);
+    const dxTx = apply2dScoreTransform(dx, W, H, txOpts);
+    const dyTx = apply2dScoreTransform(dy, W, H, txOpts);
+    const dzTx = apply2dScoreTransform(dz, W, H, txOpts);
+
+    // 1. Reconstruct phase ONCE on omni channel W (Alpha)
+    const stftW = mapImageToStftMag(wRaw, W, H, opts);
+    const wMono = griffinLimSynthesize(stftW.mag, stftW.nFrames, nFft, hop, stftW.nSamples, {
+      phase, iters, seed: 100,
+    });
+
+    // Analyze coherent complex STFT of reconstructed W
+    const fft = new Radix2FFT(nFft);
+    const win = makeHannWindow(nFft);
+    const totalBins = stftW.nFrames * stftW.nBins;
+    const wRe = new Float32Array(totalBins);
+    const wIm = new Float32Array(totalBins);
+    stftAnalyze(wMono, stftW.nFrames, nFft, hop, fft, win, wRe, wIm);
+
+    // 2. Map signed spatial dipoles onto exact STFT grid
+    const dirOpts = { sr, nFft, hop, duration, timeScale, scale, fminHz, fmaxHz, freqShiftHz };
+    const Dx = mapSignedFieldToStft(dxTx, wTx, W, H, dirOpts);
+    const Dy = mapSignedFieldToStft(dyTx, wTx, W, H, dirOpts);
+    const Dz = mapSignedFieldToStft(dzTx, wTx, W, H, dirOpts);
+
+    // 3. Modulate complex W spectrum to yield exact phase-coherent FuMa [W, X, Y, Z]
+    const invSqrt2 = Math.SQRT1_2;
+    const chW = new Float32Array(wMono.length);
+    for (let i = 0; i < wMono.length; i++) chW[i] = wMono[i] * invSqrt2;
+
+    const modRe = new Float32Array(totalBins);
+    const modIm = new Float32Array(totalBins);
+    const makeDipole = (D) => {
+      for (let i = 0; i < totalBins; i++) {
+        const d = D[i];
+        modRe[i] = wRe[i] * d;
+        modIm[i] = wIm[i] * d;
+      }
+      return applyEdgeFade(istftFromComplex(modRe, modIm, stftW.nFrames, nFft, hop, stftW.nSamples, fft, win));
+    };
+
+    const chX = makeDipole(Dx);
+    const chY = makeDipole(Dy);
+    const chZ = makeDipole(Dz);
+
+    return {
+      channels: [chW, chX, chY, chZ],
+      labels: ["W (Omni / Alpha)", "X (Front-Back / R)", "Y (Left-Right / G)", "Z (Up-Down / B)"],
+    };
+  }
+
+  // -------------------------------------------------------------------------
   // Compute Magma RGBA Spectrogram Image of Synthesized Audio
   // -------------------------------------------------------------------------
-  function computeSpectrogramImage(sig, sr, nFft, hop, scale, fminHz, fmaxHz, outH = 220, dynDb = 60) {
+  function computeSpectrogramImage(sig, sr, nFft, hop, scale, fminHz, fmaxHz, outH = 512, dynDb = 60) {
     const nBins = (nFft >> 1) + 1;
-    const nFrames = Math.max(2, Math.ceil(sig.length / hop) + 1);
+    // Use a dense display hop when synthesis hop is huge (e.g. N=65536 @ 4x -> hop=16384)
+    // so horizontal resolution stays crisp instead of stretching ~34 frames across the screen!
+    const targetFrames = nFft >= 32768 ? 160 : (nFft >= 16384 ? 220 : 320);
+    const dispHop = Math.min(hop, Math.max(256, Math.floor(sig.length / targetFrames)));
+    const nFrames = Math.max(2, Math.ceil(sig.length / dispHop) + 1);
     const fft = new Radix2FFT(nFft);
     const win = makeHannWindow(nFft);
     const re = new Float32Array(nFrames * nBins);
     const im = new Float32Array(nFrames * nBins);
-    stftAnalyze(sig, nFrames, nFft, hop, fft, win, re, im);
+    stftAnalyze(sig, nFrames, nFft, dispHop, fft, win, re, im);
 
     let sumSq = 0;
     for (let i = 0; i < sig.length; i++) sumSq += sig[i] * sig[i];
@@ -965,31 +1172,59 @@
     const fHi = Math.min(sr * 0.5, fmaxHz);
     const logLo = Math.log(Math.max(fLo, 1e-6));
     const logHi = Math.log(Math.max(fHi, 1e-6));
+    const uToFreq = (u) => (scale === "linear" ? fLo + u * (fHi - fLo) : Math.exp(logLo + u * (logHi - logLo)));
 
     const rgba = new Uint8ClampedArray(nFrames * outH * 4);
+    const invSpan = 1.0 / Math.max(outH - 1, 1);
+    const invDyn = 1.0 / Math.max(vmax - vmin, 1e-6);
+
     for (let y = 0; y < outH; y++) {
-      const u = 1 - y / Math.max(outH - 1, 1);
-      const f = scale === "linear"
-        ? fLo + u * (fHi - fLo)
-        : Math.exp(logLo + u * (logHi - logLo));
-      const bf = Math.max(0, Math.min(nBins - 1.0001, f / df));
-      const b0 = Math.floor(bf);
-      const b1 = Math.min(nBins - 1, b0 + 1);
-      const fr = bf - b0;
+      const uTop = 1 - Math.max(0, y - 0.5) * invSpan;
+      const uBot = 1 - Math.min(outH - 1, y + 0.5) * invSpan;
+      const bLo = Math.max(0, Math.min(nBins - 1.0001, uToFreq(uBot) / df));
+      const bHi = Math.max(bLo, Math.min(nBins - 1.0001, uToFreq(uTop) / df));
       const rowOff = y * nFrames * 4;
-      for (let t = 0; t < nFrames; t++) {
-        const base = t * nBins;
-        const db = (1 - fr) * magDb[base + b0] + fr * magDb[base + b1];
-        const norm = Math.max(0, Math.min(1, (db - vmin) / Math.max(vmax - vmin, 1e-6)));
-        const idx = Math.round(norm * 255) * 3;
-        const p = rowOff + t * 4;
-        rgba[p + 0] = MAGMA_LUT[idx + 0];
-        rgba[p + 1] = MAGMA_LUT[idx + 1];
-        rgba[p + 2] = MAGMA_LUT[idx + 2];
-        rgba[p + 3] = 255;
+
+      if (bHi - bLo <= 1.0) {
+        // Sub-bin vertical resolution: smooth linear interpolation between adjacent bins
+        const bf = 0.5 * (bLo + bHi);
+        const b0 = Math.floor(bf);
+        const b1 = Math.min(nBins - 1, b0 + 1);
+        const fr = bf - b0;
+        for (let t = 0; t < nFrames; t++) {
+          const base = t * nBins;
+          const db = (1 - fr) * magDb[base + b0] + fr * magDb[base + b1];
+          const norm = Math.max(0, Math.min(1, (db - vmin) * invDyn));
+          const idx = Math.round(norm * 255) * 3;
+          const p = rowOff + t * 4;
+          rgba[p + 0] = MAGMA_LUT[idx + 0];
+          rgba[p + 1] = MAGMA_LUT[idx + 1];
+          rgba[p + 2] = MAGMA_LUT[idx + 2];
+          rgba[p + 3] = 255;
+        }
+      } else {
+        // Multiple FFT bins per pixel row (e.g., N=32768/65536!): peak-preserving pooling
+        // so zero thin spectral lines are skipped or aliased!
+        const k0 = Math.max(0, Math.floor(bLo));
+        const k1 = Math.min(nBins - 1, Math.ceil(bHi));
+        for (let t = 0; t < nFrames; t++) {
+          const base = t * nBins;
+          let db = magDb[base + k0];
+          for (let k = k0 + 1; k <= k1; k++) {
+            const v = magDb[base + k];
+            if (v > db) db = v;
+          }
+          const norm = Math.max(0, Math.min(1, (db - vmin) * invDyn));
+          const idx = Math.round(norm * 255) * 3;
+          const p = rowOff + t * 4;
+          rgba[p + 0] = MAGMA_LUT[idx + 0];
+          rgba[p + 1] = MAGMA_LUT[idx + 1];
+          rgba[p + 2] = MAGMA_LUT[idx + 2];
+          rgba[p + 3] = 255;
+        }
       }
     }
-    return { rgba, width: nFrames, height: outH, rmsDb };
+    return { rgba, width: nFrames, height: outH, rmsDb, nFft, hop: dispHop };
   }
 
   // -------------------------------------------------------------------------
@@ -1046,6 +1281,7 @@
     transformRgbaImage,
     mapImageToStftMag,
     griffinLimSynthesize,
+    synthesizeAmbisonicsBFormat,
     computeSpectrogramImage,
     encodeWav,
   };

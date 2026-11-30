@@ -40,9 +40,12 @@ Rather than giving his bulky, heavy, cable-tangled laboratory contraption a gran
   - `notes`: logarithmic 12-TET musical pitch scale (supports English `C3`/`Bb4`/`G6`, Spanish `do3`/`sib4`/`sol6`, and MIDI numbers `48`–`91`).
   - `log`: logarithmic Hz.
   - `linear`: linear Hz.
-- **Up to 4 Selectable Color / Alpha Channels:**
+- **Up to 4 Selectable Color / Alpha Channels & First-Order Ambisonics B-Format:**
   - Map colors (`blue`, `yellow`, `red`, `alpha`, `luma`, any named color, or custom `#RRGGBB`) via vectorized non-negative least-squares ink unmixing (or raw RGBA mode) to independent output audio channels.
+  - **Ambisonics B-Format (`--color-mode ambisonics`):** Phase-coherent FuMa First-Order Ambisonics **`[W, X, Y, Z]`** where **`Alpha = W`** (omnidirectional pressure, `-3 dB` FuMa; auto-calculated from opacity or background contrast) and **`R / G / B = X / Y / Z`** (`2c - 1` signed front/back, left/right, up/down dipoles). Includes an interactive **Ambisonics 3D Spatial Brush** (2D azimuth radar pad, elevation slider, cardinal presets, and **360° Orbit Stroke**) plus real-time stereo cardioid monitoring and raw 4-channel FuMa WAV export.
   - Live **Mute / Solo / Gain / Stereo Pan** mixer during playback + channel-synced drawing swatches.
+- **High-Resolution IFFT Engine:**
+  - Configurable **FFT Window Size** (`512` up to `65536` samples, down to `0.67 Hz` bin resolution) and **Overlap / Hop** (`4×` to `32×`), with peak-preserving high-resolution spectrogram rendering.
 - **Independent View Scaling (Visual Only):**
   - Scale **Zoom X** (`1.0×–12.0×`, `Ctrl+Wheel`) and **Zoom Y** (`0.5×–5.0×`, `Shift+Wheel` or **drag any panel's bottom border**) independently, with a **sticky left frequency-axis gutter**, adaptive semitone/time ticks, `Fit 1:1` (`0` key), and **Playhead Auto-Follow**.
 - **Audio & Score Transformations:**
@@ -60,7 +63,7 @@ Open [`docs/index.html`](docs/index.html) directly in any modern browser, or ser
 cd docs && python3 -m http.server 8000
 # open http://127.0.0.1:8000
 ```
-Includes two 1-click demos: **Caryevschi Paraboloides 1** and **4-Ch Colors (`blue / yellow / red / alpha`)**.
+Includes three 1-click demos: **Caryevschi Paraboloides 1**, **4-Ch Colors (`blue / yellow / red / alpha`)**, and **Ambisonics B-Format (`W=α, XYZ=RGB`)**.
 
 ### 2. Python Qt Desktop App
 ```bash
@@ -81,9 +84,24 @@ python3 beluga.py score.svg -o quad.wav \
   --scale log --fmin 150 --fmax 3000 --duration 12 \
   --channels blue,yellow,red,alpha --pitch-scale 0.75 --timbre warm --split-channels
 
+# Phase-coherent First-Order Ambisonics B-Format (FuMa: W=Alpha, X=R, Y=G, Z=B):
+python3 beluga.py examples/ambisonics_bformat_orbit.svg -o orbit_bformat.wav \
+  --color-mode ambisonics --scale notes --fmin C3 --fmax C6 --duration 8
+
 # See all CLI flags:
 python3 beluga.py --help
 ```
+
+### Ambisonics B-Format RGBA Encoding (`--color-mode ambisonics`)
+
+| RGBA Channel | B-Format (FuMa) | Spatial Axis | Example Color (`Alpha = 1.0`) |
+|---|---|---|---|
+| **Alpha (`A`)** | **`W`** (Omni, `-3 dB`) | Omnidirectional pressure *(auto from opacity/contrast)* | `#808080` = Pure Omni |
+| **Red (`R`)** | **`X = 2R - 1`** | Front (`+1`) / Back (`-1`) | `#ff8080` Front · `#008080` Back |
+| **Green (`G`)** | **`Y = 2G - 1`** | Left (`+1`) / Right (`-1`) | `#80ff80` Left · `#800080` Right |
+| **Blue (`B`)** | **`Z = 2B - 1`** | Up / Zenith (`+1`) / Down / Nadir (`-1`) | `#8080ff` Up · `#808000` Down |
+
+Phase is reconstructed **once** on `W` via Griffin-Lim and modulated coherently onto `[X, Y, Z]` so all 4 channels maintain exact `0° / 180°` phase alignment for any Ambisonics decoder (HOA/FOA DAW plugins, binaural, or speaker domes). In-app playback decodes `[W, X, Y, Z]` to stereo headphones via a virtual cardioid matrix, while **Export WAV** writes the raw 4-channel FuMa B-Format file.
 
 ---
 
@@ -116,7 +134,8 @@ beluga/
 │   ├── app.js             # Web Audio multi-channel player, drawing tools & stacked canvas UI
 │   └── screenshots/       # Verified app screenshots
 ├── examples/
-│   └── AR-BeUNQ_FFVR-ITDT-67_clean.pdf   # Clean vector reconstruction of Caryevschi's score
+│   ├── AR-BeUNQ_FFVR-ITDT-67_clean.pdf   # Clean vector reconstruction of Caryevschi's score
+│   └── ambisonics_bformat_orbit.svg      # First-Order Ambisonics B-Format 3D orbit demo
 ├── requirements.txt
 ├── LICENSE
 └── README.md

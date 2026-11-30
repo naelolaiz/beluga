@@ -64,30 +64,55 @@ def spectrogram_to_rgb(
     scale: str,
     fmin_hz: float,
     fmax_hz: float,
-    out_h: int = 260,
+    out_h: int = 512,
     dyn_range_db: float = 60.0,
 ) -> Tuple[np.ndarray, float]:
     rms = float(np.sqrt(np.mean(sig ** 2))) if len(sig) else 0.0
     rms_db = 20.0 * math.log10(max(rms, 1e-12))
 
-    freqs, _, Zxx = stft(sig, fs=sr, window="hann", nperseg=n_fft, noverlap=n_fft - hop, nfft=n_fft)
+    # Adaptive dense display hop so large windows (e.g. N=65536 @ 4x) never stretch ~34 cols!
+    disp_hop = min(hop, max(256, len(sig) // 220)) if len(sig) > 0 else hop
+    freqs, _, Zxx = stft(sig, fs=sr, window="hann", nperseg=n_fft, noverlap=n_fft - disp_hop, nfft=n_fft)
     mag_db = 20.0 * np.log10(np.abs(Zxx) + 1e-10)
     vmax = float(np.max(mag_db)) if rms > 1e-10 else 0.0
     vmin = vmax - dyn_range_db
 
     f_lo = max(1.0 if scale != "linear" else 0.0, fmin_hz)
     f_hi = min(sr / 2.0, fmax_hz)
-    if scale in ("log", "notes"):
-        row_freqs = np.geomspace(f_hi, f_lo, out_h)
-    else:
-        row_freqs = np.linspace(f_hi, f_lo, out_h)
-
     df = freqs[1] - freqs[0]
-    bin_idx = np.clip(row_freqs / df, 0.0, len(freqs) - 1.0001)
-    b0 = np.floor(bin_idx).astype(np.int32)
-    b1 = np.minimum(b0 + 1, len(freqs) - 1)
-    frac = (bin_idx - b0)[:, None]
-    grid_db = (1.0 - frac) * mag_db[b0, :] + frac * mag_db[b1, :]
+    n_bins = len(freqs)
+    n_frames = mag_db.shape[1]
+
+    # Compute pixel-edge frequencies so rows spanning >1 FFT bin (e.g. N=65536) use peak pooling!
+    y_idx = np.arange(out_h, dtype=np.float64)
+    u_top = 1.0 - np.clip(y_idx - 0.5, 0.0, max(out_h - 1, 1)) / max(out_h - 1, 1)
+    u_bot = 1.0 - np.clip(y_idx + 0.5, 0.0, max(out_h - 1, 1)) / max(out_h - 1, 1)
+    if scale in ("log", "notes"):
+        log_lo = math.log(max(f_lo, 1e-6))
+        log_hi = math.log(max(f_hi, 1e-6))
+        f_top = np.exp(log_lo + u_top * (log_hi - log_lo))
+        f_bot = np.exp(log_lo + u_bot * (log_hi - log_lo))
+    else:
+        f_top = f_lo + u_top * (f_hi - f_lo)
+        f_bot = f_lo + u_bot * (f_hi - f_lo)
+
+    b_lo = np.clip(f_bot / df, 0.0, n_bins - 1.0001)
+    b_hi = np.clip(f_top / df, b_lo, n_bins - 1.0001)
+
+    grid_db = np.empty((out_h, n_frames), dtype=np.float64)
+    for y in range(out_h):
+        lo_y = float(b_lo[y])
+        hi_y = float(b_hi[y])
+        if hi_y - lo_y <= 1.0:
+            bf = 0.5 * (lo_y + hi_y)
+            k0 = int(math.floor(bf))
+            k1 = min(k0 + 1, n_bins - 1)
+            fr = bf - k0
+            grid_db[y] = (1.0 - fr) * mag_db[k0] + fr * mag_db[k1]
+        else:
+            k0 = max(0, int(math.floor(lo_y)))
+            k1 = min(n_bins - 1, int(math.ceil(hi_y)))
+            grid_db[y] = np.max(mag_db[k0 : k1 + 1], axis=0)
 
     norm = np.clip((grid_db - vmin) / max(vmax - vmin, 1e-6), 0.0, 1.0)
     lut_idx = (norm * 255.0).astype(np.uint8)
@@ -206,12 +231,22 @@ def channel_spec_to_qcolor(spec: str, bg_mode: str = "white") -> QtGui.QColor:
 # Streaming Real-Time Multi-Channel Audio Engine (sounddevice or pw-play/paplay/aplay)
 # ---------------------------------------------------------------------------
 
+# FuMa B-Format [W, X, Y, Z] -> stereo cardioid monitor matrix (gainL, gainR)
+BFORMAT_STEREO_MATRIX = (
+    (0.7071,  0.7071),  # W (Omni)
+    (0.25,    0.25),    # X (Front/Back cardioid bias)
+    (0.65,   -0.65),    # Y (Left + / Right -)
+    (0.12,    0.12),    # Z (subtle elevation cue on stereo monitor)
+)
+
+
 class StreamingAudioPlayer:
     def __init__(self):
         self._lock = threading.Lock()
         self.audio: Optional[np.ndarray] = None
         self.sr: int = 48000
         self.n_ch: int = 0
+        self.ambisonics_decode: bool = False
 
         self.gains: List[float] = [1.0, 1.0, 1.0, 1.0]
         self.pans: List[float] = [0.0, 0.0, 0.0, 0.0]
@@ -298,12 +333,17 @@ class StreamingAudioPlayer:
             total = len(self.audio)
             any_solo = any(self.solos[:self.n_ch])
             ch_weights = []
+            use_bformat = self.ambisonics_decode and self.n_ch == 4
             for c in range(self.n_ch):
                 active = self.solos[c] if any_solo else (not self.mutes[c])
                 g = (self.gains[c] if active else 0.0) * self.master_gain
-                pan = float(np.clip(self.pans[c], -1.0, 1.0))
-                ang = (pan + 1.0) * (math.pi / 4.0)
-                ch_weights.append((g * math.cos(ang), g * math.sin(ang)))
+                if use_bformat:
+                    ml, mr = BFORMAT_STEREO_MATRIX[c]
+                    ch_weights.append((g * ml, g * mr))
+                else:
+                    pan = float(np.clip(self.pans[c], -1.0, 1.0))
+                    ang = (pan + 1.0) * (math.pi / 4.0)
+                    ch_weights.append((g * math.cos(ang), g * math.sin(ang)))
             loop = self.loop
             rate = self.playback_rate
 
@@ -507,12 +547,6 @@ class SynthWorker(QtCore.QThread):
                     Path(p["input_path"]), dpi=p["dpi"], pdf_page=p["pdf_page"], crop=p["crop"]
                 )
 
-            self.progress.emit(f"Extracting {len(p['channels'])} channel(s)...")
-            maps, labels, bg_rgb, is_dark = core.extract_channel_maps(
-                rgba, p["channels"],
-                polarity=p["polarity"], bg_spec=p["bg"], color_mode=p["color_mode"],
-            )
-
             scale = p["scale"]
             sr = p["sr"]
             n_fft = p["n_fft"]
@@ -525,16 +559,15 @@ class SynthWorker(QtCore.QThread):
 
             eff_phase = "random" if p["timbre"] == "noise" else p["phase"]
             eff_iters = 0 if p["timbre"] == "noise" else p["gl_iters"]
+            is_ambisonics = (p["color_mode"] == "ambisonics")
 
-            n_samples = int(round(duration * sr))
-            n_ch = len(maps)
-            audio = np.zeros((n_samples, n_ch), dtype=np.float64)
-
-            for c in range(n_ch):
-                self.progress.emit(f"Synthesizing Ch {c + 1}/{n_ch} [{labels[c]}] via IFFT...")
-                mag = core.map_image_to_stft_mag(
-                    maps[c], sr=sr, n_fft=n_fft, hop=hop, duration=duration,
-                    scale=scale, fmin=fmin_hz, fmax=fmax_hz,
+            if is_ambisonics:
+                self.progress.emit("Synthesizing 4-ch Ambisonics B-Format (W=Alpha, X/Y/Z=R/G/B)...")
+                audio, labels, maps = core.synthesize_ambisonics_bformat(
+                    rgba, sr=sr, n_fft=n_fft, hop=hop, duration=duration,
+                    scale=scale, fmin_hz=fmin_hz, fmax_hz=fmax_hz,
+                    phase_mode=eff_phase, n_iter=eff_iters,
+                    timbre=p["timbre"], spectral_tilt=p["spectral_tilt"],
                     threshold=p["threshold"], gamma=p["gamma"], blur_px=p["blur"],
                     equal_loudness=p["equal_loudness"],
                     pitch_scale=float(p.get("pitch_scale", 1.0)),
@@ -545,16 +578,47 @@ class SynthWorker(QtCore.QThread):
                     time_shift=float(p.get("time_shift", 0.0)),
                     shear=float(p.get("shear", 0.0)),
                 )
-                mag = core.apply_spectral_timbre(
-                    mag, timbre=p["timbre"], spectral_tilt_db_per_oct=p["spectral_tilt"], sr=sr
-                )
-                audio[:, c] = core.griffin_lim_istft(
-                    mag, sr=sr, n_fft=n_fft, hop=hop, n_samples=n_samples,
-                    phase_mode=eff_phase, n_iter=eff_iters, seed=100 + c,
+                n_ch = 4
+                bg_rgb = np.array([0.0, 0.0, 0.0])
+                is_dark = False
+            else:
+                self.progress.emit(f"Extracting {len(p['channels'])} channel(s)...")
+                maps, labels, bg_rgb, is_dark = core.extract_channel_maps(
+                    rgba, p["channels"],
+                    polarity=p["polarity"], bg_spec=p["bg"], color_mode=p["color_mode"],
                 )
 
+                n_samples = int(round(duration * sr))
+                n_ch = len(maps)
+                audio = np.zeros((n_samples, n_ch), dtype=np.float64)
+
+                for c in range(n_ch):
+                    self.progress.emit(f"Synthesizing Ch {c + 1}/{n_ch} [{labels[c]}] via IFFT...")
+                    mag = core.map_image_to_stft_mag(
+                        maps[c], sr=sr, n_fft=n_fft, hop=hop, duration=duration,
+                        scale=scale, fmin=fmin_hz, fmax=fmax_hz,
+                        threshold=p["threshold"], gamma=p["gamma"], blur_px=p["blur"],
+                        equal_loudness=p["equal_loudness"],
+                        pitch_scale=float(p.get("pitch_scale", 1.0)),
+                        pitch_anchor=str(p.get("pitch_anchor", "center")),
+                        freq_shift_hz=float(p.get("freq_shift_hz", 0.0)),
+                        reverse_time=bool(p.get("reverse_time", False)),
+                        invert_pitch=bool(p.get("invert_pitch", False)),
+                        time_shift=float(p.get("time_shift", 0.0)),
+                        shear=float(p.get("shear", 0.0)),
+                    )
+                    mag = core.apply_spectral_timbre(
+                        mag, timbre=p["timbre"], spectral_tilt_db_per_oct=p["spectral_tilt"], sr=sr
+                    )
+                    audio[:, c] = core.griffin_lim_istft(
+                        mag, sr=sr, n_fft=n_fft, hop=hop, n_samples=n_samples,
+                        phase_mode=eff_phase, n_iter=eff_iters, seed=100 + c,
+                    )
+
+            # Always global-normalize Ambisonics so exact W:X:Y:Z spatial ratios are preserved!
+            eff_norm = "global" if is_ambisonics else p["normalize"]
             target_peak = 10.0 ** (-1.0 / 20.0)
-            if p["normalize"] == "per-channel":
+            if eff_norm == "per-channel":
                 for c in range(n_ch):
                     pk = float(np.max(np.abs(audio[:, c])))
                     if pk > 1e-12:
@@ -570,7 +634,7 @@ class SynthWorker(QtCore.QThread):
             for c in range(n_ch):
                 rgb, rms_db = spectrogram_to_rgb(
                     audio[:, c], sr=sr, n_fft=n_fft, hop=hop,
-                    scale=scale, fmin_hz=fmin_hz, fmax_hz=fmax_hz, out_h=260,
+                    scale=scale, fmin_hz=fmin_hz, fmax_hz=fmax_hz, out_h=512,
                 )
                 spec_rgbs.append(rgb)
                 rms_dbs.append(rms_db)
@@ -591,9 +655,120 @@ class SynthWorker(QtCore.QThread):
                 "rms_dbs": rms_dbs,
                 "bg_rgb": bg_rgb,
                 "is_dark": is_dark,
+                "is_ambisonics": is_ambisonics,
             })
         except Exception as exc:
             self.failed.emit(str(exc))
+
+
+# ---------------------------------------------------------------------------
+# Ambisonics 3D Spatial Brush Helper & Interactive Radar Pad Widget
+# ---------------------------------------------------------------------------
+
+def ambi_dir_to_vec_qcolor(az_deg: float, el_deg: float, radius: float = 1.0) -> Tuple[float, float, float, QtGui.QColor]:
+    az = math.radians(az_deg)
+    el = math.radians(el_deg)
+    r = float(np.clip(radius, 0.0, 1.0))
+    cos_el = math.cos(el)
+    x = r * cos_el * math.cos(az)
+    y = r * cos_el * math.sin(az)
+    z = r * math.sin(el)
+    cr = int(round(np.clip(0.5 * (x + 1.0), 0.0, 1.0) * 255))
+    cg = int(round(np.clip(0.5 * (y + 1.0), 0.0, 1.0) * 255))
+    cb = int(round(np.clip(0.5 * (z + 1.0), 0.0, 1.0) * 255))
+    return x, y, z, QtGui.QColor(cr, cg, cb)
+
+
+class AmbisonicsRadarWidget(QtWidgets.QWidget):
+    """Interactive top-down 2D Azimuth & Directivity radar pad (F=top, L=left, B=bottom, R=right)."""
+    directionChanged = Signal(float, float)  # (az_deg, radius)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(62, 62)
+        self.setCursor(QtCore.Qt.CursorShape.CrossCursor)
+        self.az_deg: float = 0.0
+        self.el_deg: float = 0.0
+        self.radius: float = 1.0
+        self._dragging: bool = False
+
+    def set_state(self, az_deg: float, el_deg: float, radius: float) -> None:
+        self.az_deg = float(az_deg)
+        self.el_deg = float(el_deg)
+        self.radius = float(np.clip(radius, 0.0, 1.0))
+        self.update()
+
+    def _update_from_pos(self, pos: QtCore.QPointF) -> None:
+        cx, cy = self.width() * 0.5, self.height() * 0.5
+        rad = max(1.0, min(cx, cy) - 5.0)
+        sx = (pos.x() - cx) / rad
+        sy = (pos.y() - cy) / rad
+        x = -sy  # Front (+X) = UP
+        y = -sx  # Left (+Y) = LEFT
+        r = min(1.0, math.hypot(x, y))
+        self.radius = 0.0 if r < 0.12 else r
+        if r >= 0.05:
+            self.az_deg = math.degrees(math.atan2(y, x))
+        self.update()
+        self.directionChanged.emit(self.az_deg, self.radius)
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._update_from_pos(event.position())
+
+    def mouseMoveEvent(self, event):
+        if self._dragging:
+            self._update_from_pos(event.position())
+
+    def mouseReleaseEvent(self, event):
+        self._dragging = False
+
+    def paintEvent(self, event):
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        cx, cy = self.width() * 0.5, self.height() * 0.5
+        rad = min(cx, cy) - 4.0
+
+        p.setBrush(QtGui.QColor(27, 33, 45))
+        p.setPen(QtGui.QPen(QtGui.QColor(72, 85, 110), 1.4))
+        p.drawEllipse(QtCore.QPointF(cx, cy), rad, rad)
+
+        # Colored directional perimeter segments
+        steps = 36
+        rect_f = QtCore.QRectF(cx - rad + 1.5, cy - rad + 1.5, 2 * (rad - 1.5), 2 * (rad - 1.5))
+        for i in range(steps):
+            a0 = (i / steps) * 360.0
+            _, _, _, col = ambi_dir_to_vec_qcolor(a0, self.el_deg, 1.0)
+            p.setPen(QtGui.QPen(col, 2.8))
+            # Qt startAngle: 0=3 o'clock, positive=CCW; Front (az=0) is 12 o'clock (90 deg)
+            start_deg = 90.0 + a0
+            p.drawArc(rect_f, int(round(start_deg * 16)), int(round((360.0 / steps) * 16)))
+
+        # Crosshair & inner omni ring
+        p.setPen(QtGui.QPen(QtGui.QColor(180, 195, 220, 65), 1.0))
+        p.setBrush(QtCore.Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QtCore.QPointF(cx, cy), rad * 0.5, rad * 0.5)
+        p.drawLine(QtCore.QPointF(cx - rad + 4, cy), QtCore.QPointF(cx + rad - 4, cy))
+        p.drawLine(QtCore.QPointF(cx, cy - rad + 4), QtCore.QPointF(cx, cy + rad - 4))
+
+        # Cardinal F/B/L/R labels
+        p.setFont(QtGui.QFont("Sans Serif", 7, QtGui.QFont.Weight.Bold))
+        p.setPen(QtGui.QColor(200, 212, 234))
+        p.drawText(QtCore.QRectF(cx - 6, cy - rad + 2, 12, 11), QtCore.Qt.AlignmentFlag.AlignCenter, "F")
+        p.drawText(QtCore.QRectF(cx - 6, cy + rad - 13, 12, 11), QtCore.Qt.AlignmentFlag.AlignCenter, "B")
+        p.drawText(QtCore.QRectF(cx - rad + 2, cy - 6, 11, 12), QtCore.Qt.AlignmentFlag.AlignCenter, "L")
+        p.drawText(QtCore.QRectF(cx + rad - 13, cy - 6, 11, 12), QtCore.Qt.AlignmentFlag.AlignCenter, "R")
+
+        # Aim vector & handle
+        x, y, _, col = ambi_dir_to_vec_qcolor(self.az_deg, self.el_deg, self.radius)
+        px = cx - y * (rad - 5.0)
+        py = cy - x * (rad - 5.0)
+        p.setPen(QtGui.QPen(QtGui.QColor(80, 245, 255), 1.4))
+        p.drawLine(QtCore.QPointF(cx, cy), QtCore.QPointF(px, py))
+        p.setBrush(col)
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255), 1.4))
+        p.drawEllipse(QtCore.QPointF(px, py), 4.2, 4.2)
 
 
 # ---------------------------------------------------------------------------
@@ -639,6 +814,8 @@ class StackedSpectrogramWidget(QtWidgets.QWidget):
         self.spec_qimgs: List[QtGui.QImage] = []
         self.labels: List[str] = []
         self.rms_dbs: List[float] = []
+        self.synth_sr: int = 48000
+        self.synth_n_fft: int = 4096
         self.duration: float = 15.0
         self.scale: str = "notes"
         self.fmin_hz: float = 130.81
@@ -654,6 +831,11 @@ class StackedSpectrogramWidget(QtWidgets.QWidget):
         self.arc_curvature: float = 0.42
         self.guide_grid: bool = True
         self.snap_pitch: bool = False
+        # Ambisonics 360° orbit stroke state
+        self.ambi_orbit_active: bool = False
+        self.ambi_az_deg: float = 0.0
+        self.ambi_el_deg: float = 0.0
+        self.ambi_radius: float = 1.0
 
         # Active gesture state
         self.cursor_time: float = 0.0
@@ -855,6 +1037,8 @@ class StackedSpectrogramWidget(QtWidgets.QWidget):
         self.spec_qimgs = [rgb_u8_to_qimage(rgb) for rgb in result["spec_rgbs"]]
         self.labels = list(result["labels"])
         self.rms_dbs = list(result["rms_dbs"])
+        self.synth_sr = int(result.get("sr", 48000))
+        self.synth_n_fft = int(result.get("n_fft", 4096))
         self.update_axis_params(result["scale"], result["fmin_hz"], result["fmax_hz"], result["duration"])
         self.cursor_time = 0.0
         self.refresh_geometry()
@@ -864,8 +1048,15 @@ class StackedSpectrogramWidget(QtWidgets.QWidget):
             self.cursor_time = t
             self.update()
 
+    def _stroke_color_at_x(self, work_x: float) -> QtGui.QColor:
+        if self.ambi_orbit_active and self.work_qimg is not None and self.work_qimg.width() > 1:
+            az = self.ambi_az_deg + (work_x / float(self.work_qimg.width())) * 360.0
+            _, _, _, col = ambi_dir_to_vec_qcolor(az, self.ambi_el_deg, max(0.25, self.ambi_radius))
+            return col
+        return self.draw_color
+
     # ---- Programmatic Drawing Primitives (also usable from tests!) ----
-    def _configure_painter(self, painter: QtGui.QPainter, is_eraser: bool = False) -> QtGui.QPen:
+    def _configure_painter(self, painter: QtGui.QPainter, is_eraser: bool = False, override_color: Optional[QtGui.QColor] = None) -> QtGui.QPen:
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
         if is_eraser:
             if self.canvas_bg_mode == "transparent":
@@ -876,7 +1067,7 @@ class StackedSpectrogramWidget(QtWidgets.QWidget):
                 col = QtGui.QColor(0, 0, 0, 255) if self.canvas_bg_mode == "black" else QtGui.QColor(255, 255, 255, 255)
         else:
             painter.setCompositionMode(QtGui.QPainter.CompositionMode.CompositionMode_SourceOver)
-            col = QtGui.QColor(self.draw_color)
+            col = QtGui.QColor(override_color if override_color is not None else self.draw_color)
             col.setAlphaF(float(np.clip(self.brush_opacity, 0.01, 1.0)))
 
         pen = QtGui.QPen(col, self.brush_size, QtCore.Qt.PenStyle.SolidLine,
@@ -884,14 +1075,15 @@ class StackedSpectrogramWidget(QtWidgets.QWidget):
         painter.setPen(pen)
         return pen
 
-    def _stamp_soft_segment(self, painter: QtGui.QPainter, p0: QtCore.QPointF, p1: QtCore.QPointF):
+    def _stamp_soft_segment(self, painter: QtGui.QPainter, p0: QtCore.QPointF, p1: QtCore.QPointF, override_color: Optional[QtGui.QColor] = None):
         """Render soft radial-feathered stroke when brush_softness > 0."""
         dist = math.hypot(p1.x() - p0.x(), p1.y() - p0.y())
         rad = max(1.5, 0.5 * self.brush_size + self.brush_softness)
         steps = max(1, int(math.ceil(dist / max(1.0, rad * 0.25))))
-        col_c = QtGui.QColor(self.draw_color)
+        base_col = override_color if override_color is not None else self.draw_color
+        col_c = QtGui.QColor(base_col)
         col_c.setAlphaF(float(np.clip(self.brush_opacity * 0.35, 0.02, 1.0)))
-        col_edge = QtGui.QColor(self.draw_color)
+        col_edge = QtGui.QColor(base_col)
         col_edge.setAlphaF(0.0)
 
         painter.setPen(QtCore.Qt.PenStyle.NoPen)
@@ -911,12 +1103,28 @@ class StackedSpectrogramWidget(QtWidgets.QWidget):
         if self.work_qimg is None:
             return
         painter = QtGui.QPainter(self.work_qimg)
-        if not is_eraser and self.brush_softness > 0.25:
-            painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
-            self._stamp_soft_segment(painter, p0, p1)
+        if not is_eraser and self.ambi_orbit_active and math.hypot(p1.x() - p0.x(), p1.y() - p0.y()) > 8.0:
+            steps = 48
+            for i in range(steps):
+                t0 = i / float(steps)
+                t1 = (i + 1) / float(steps)
+                a = QtCore.QPointF(p0.x() + t0 * (p1.x() - p0.x()), p0.y() + t0 * (p1.y() - p0.y()))
+                b = QtCore.QPointF(p0.x() + t1 * (p1.x() - p0.x()), p0.y() + t1 * (p1.y() - p0.y()))
+                col = self._stroke_color_at_x(0.5 * (a.x() + b.x()))
+                if self.brush_softness > 0.25:
+                    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+                    self._stamp_soft_segment(painter, a, b, override_color=col)
+                else:
+                    self._configure_painter(painter, is_eraser=False, override_color=col)
+                    painter.drawLine(a, b)
         else:
-            self._configure_painter(painter, is_eraser=is_eraser)
-            painter.drawLine(p0, p1)
+            col = None if is_eraser else self._stroke_color_at_x(0.5 * (p0.x() + p1.x()))
+            if not is_eraser and self.brush_softness > 0.25:
+                painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+                self._stamp_soft_segment(painter, p0, p1, override_color=col)
+            else:
+                self._configure_painter(painter, is_eraser=is_eraser, override_color=col)
+                painter.drawLine(p0, p1)
         painter.end()
         if commit:
             self._push_undo()
@@ -927,17 +1135,23 @@ class StackedSpectrogramWidget(QtWidgets.QWidget):
         if self.work_qimg is None:
             return
         painter = QtGui.QPainter(self.work_qimg)
-        if self.brush_softness > 0.25:
+        if self.brush_softness > 0.25 or self.ambi_orbit_active:
             painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
             prev = p0
-            for i in range(1, 49):
-                t = i / 48.0
+            steps = 64
+            for i in range(1, steps + 1):
+                t = i / float(steps)
                 mt = 1.0 - t
                 pt = QtCore.QPointF(
                     mt * mt * p0.x() + 2 * mt * t * ctrl.x() + t * t * p2.x(),
                     mt * mt * p0.y() + 2 * mt * t * ctrl.y() + t * t * p2.y(),
                 )
-                self._stamp_soft_segment(painter, prev, pt)
+                col = self._stroke_color_at_x(0.5 * (prev.x() + pt.x()))
+                if self.brush_softness > 0.25:
+                    self._stamp_soft_segment(painter, prev, pt, override_color=col)
+                else:
+                    self._configure_painter(painter, is_eraser=False, override_color=col)
+                    painter.drawLine(prev, pt)
                 prev = pt
         else:
             self._configure_painter(painter, is_eraser=False)
@@ -1047,7 +1261,8 @@ class StackedSpectrogramWidget(QtWidgets.QWidget):
                 lbl = self.labels[ch]
                 rms_db = self.rms_dbs[ch]
                 p.setPen(self._badge_color(lbl))
-                title = f"Channel {ch + 1}  [{lbl}]  —  Synthesized Spectrogram (RMS {rms_db:.1f} dBFS)"
+                df_hz = self.synth_sr / float(max(1, self.synth_n_fft))
+                title = f"Channel {ch + 1}  [{lbl}]  —  Spectrogram (RMS {rms_db:.1f} dBFS)  [N={self.synth_n_fft}, Δf={df_hz:.2f} Hz]"
                 p.drawText(title_x, rect.top() - 6, title)
                 p.drawImage(rect, self.spec_qimgs[ch])
 
@@ -1192,6 +1407,14 @@ class StackedSpectrogramWidget(QtWidgets.QWidget):
     @staticmethod
     def _badge_color(label: str) -> QtGui.QColor:
         l = label.lower()
+        if l.startswith("w ("):
+            return QtGui.QColor(230, 235, 245)
+        if l.startswith("x ("):
+            return QtGui.QColor(255, 112, 112)
+        if l.startswith("y ("):
+            return QtGui.QColor(107, 224, 136)
+        if l.startswith("z ("):
+            return QtGui.QColor(107, 168, 255)
         if l in core.NAMED_COLORS:
             r, g, b = core.NAMED_COLORS[l]
             return QtGui.QColor(int(min(1.0, 0.35 + 0.65 * r) * 255),
@@ -1519,11 +1742,15 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         row_open = QtWidgets.QHBoxLayout()
         self.btn_open = QtWidgets.QPushButton("Open File…")
         self.btn_open.clicked.connect(self._open_file_dialog)
-        self.btn_preset = QtWidgets.QPushButton("Caryevschi Preset")
+        self.btn_preset = QtWidgets.QPushButton("Caryevschi")
         self.btn_preset.setToolTip("Load AR-BeUNQ_FFVR-ITDT-67_clean.pdf with exact plot crop & musical note settings")
         self.btn_preset.clicked.connect(self._apply_caryevschi_preset)
+        self.btn_bformat = QtWidgets.QPushButton("B-Format Demo")
+        self.btn_bformat.setToolTip("Load First-Order Ambisonics B-Format demo (Alpha=W, R/G/B=X/Y/Z)")
+        self.btn_bformat.clicked.connect(self._apply_ambisonics_demo)
         row_open.addWidget(self.btn_open)
         row_open.addWidget(self.btn_preset)
+        row_open.addWidget(self.btn_bformat)
         gf.addLayout(row_open)
 
         self.lbl_file = QtWidgets.QLabel("No file loaded (draw directly or drop image/SVG/PDF)")
@@ -1586,7 +1813,8 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         row_cm = QtWidgets.QHBoxLayout()
         row_cm.addWidget(QtWidgets.QLabel("Color Mode:"))
         self.cb_color_mode = QtWidgets.QComboBox()
-        self.cb_color_mode.addItems(["unmix", "raw"])
+        self.cb_color_mode.addItems(["unmix", "raw", "ambisonics"])
+        self.cb_color_mode.currentTextChanged.connect(lambda _: self._sync_ambi_brush_ui(apply_color=(self.cb_color_mode.currentText() == "ambisonics")))
         row_cm.addWidget(self.cb_color_mode)
         btn_4ch = QtWidgets.QPushButton("B/Y/R/A")
         btn_4ch.setToolTip("Quick-enable 4 channels: blue, yellow, red, alpha")
@@ -1665,7 +1893,7 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         self.cb_nfft.addItems(["512", "1024", "2048", "4096", "8192", "16384", "32768", "65536"])
         self.cb_nfft.setCurrentText("4096")
         self.cb_hop_div = QtWidgets.QComboBox()
-        self.cb_hop_div.addItems(["4 (N/4)", "8 (N/8)", "16 (N/16)"])
+        self.cb_hop_div.addItems(["4 (N/4)", "8 (N/8)", "16 (N/16)", "32 (N/32)"])
         self.cb_hop_div.setCurrentIndex(1)
         self.cb_phase = QtWidgets.QComboBox()
         self.cb_phase.addItems(["griffin-lim", "random", "zero"])
@@ -1827,6 +2055,9 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         btn_nt = QtWidgets.QPushButton("New Transp.")
         btn_nt.setToolTip("New transparent RGBA canvas (ideal for 4-channel color + alpha)")
         btn_nt.clicked.connect(lambda: self._new_blank_canvas("transparent"))
+        btn_nf = QtWidgets.QPushButton("New FOA")
+        btn_nf.setToolTip("New Ambisonics B-Format canvas (draw 3D direction colors; W=Alpha auto-calculated)")
+        btn_nf.clicked.connect(self._new_ambisonics_canvas)
         btn_clr = QtWidgets.QPushButton("Clear")
         btn_clr.clicked.connect(lambda: self.viewer.clear_canvas())
         self.btn_undo = QtWidgets.QPushButton("↶")
@@ -1837,7 +2068,7 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         self.btn_redo.setFixedWidth(30)
         self.btn_redo.setToolTip("Redo (Ctrl+Shift+Z)")
         self.btn_redo.setEnabled(False)
-        for b in (btn_nw, btn_nb, btn_nt, btn_clr, self.btn_undo, self.btn_redo):
+        for b in (btn_nw, btn_nb, btn_nt, btn_nf, btn_clr, self.btn_undo, self.btn_redo):
             dr1.addWidget(b)
 
         dr1.addSpacing(8)
@@ -1946,6 +2177,63 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
 
         right.addWidget(draw_bar)
 
+        # Ambisonics B-Format 3D Spatial Brush Bar (shown automatically in Ambisonics mode)
+        self.ambi_bar = QtWidgets.QFrame()
+        self.ambi_bar.setFrameShape(QtWidgets.QFrame.Shape.StyledPanel)
+        self.ambi_bar.setStyleSheet("QFrame { background: #141a24; border: 1px solid #29384f; border-radius: 4px; }")
+        ambi_l = QtWidgets.QHBoxLayout(self.ambi_bar)
+        ambi_l.setContentsMargins(8, 3, 8, 3)
+        ambi_l.setSpacing(7)
+
+        lbl_ab = QtWidgets.QLabel("AMBISONICS 3D BRUSH")
+        lbl_ab.setStyleSheet("color: #50f5ff; font-weight: bold; font-size: 10px; border: none;")
+        ambi_l.addWidget(lbl_ab)
+
+        self.ambi_radar = AmbisonicsRadarWidget()
+        self.ambi_radar.directionChanged.connect(self._on_ambi_radar_changed)
+        ambi_l.addWidget(self.ambi_radar)
+
+        self.lbl_ambi_el = QtWidgets.QLabel("Elev 0°")
+        self.lbl_ambi_el.setStyleSheet("font-size: 11px; color: #b7c4db; border: none;")
+        ambi_l.addWidget(self.lbl_ambi_el)
+        self.sl_ambi_el = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
+        self.sl_ambi_el.setRange(-90, 90)
+        self.sl_ambi_el.setSingleStep(5)
+        self.sl_ambi_el.setValue(0)
+        self.sl_ambi_el.setFixedWidth(72)
+        self.sl_ambi_el.valueChanged.connect(self._on_ambi_elev_changed)
+        ambi_l.addWidget(self.sl_ambi_el)
+
+        for label, az, el, rad in (
+            ("Front", 0.0, 0.0, 1.0),
+            ("Left", 90.0, 0.0, 1.0),
+            ("Back", 180.0, 0.0, 1.0),
+            ("Right", -90.0, 0.0, 1.0),
+            ("Up", 0.0, 90.0, 1.0),
+            ("Down", 0.0, -90.0, 1.0),
+            ("Omni", 0.0, 0.0, 0.0),
+        ):
+            b = QtWidgets.QPushButton(label)
+            b.setMaximumWidth(48)
+            b.clicked.connect(lambda _=False, a=az, e=el, r=rad: self._set_ambi_direction(a, e, r))
+            ambi_l.addWidget(b)
+
+        self.chk_ambi_orbit = QtWidgets.QCheckBox("360° Orbit Stroke")
+        self.chk_ambi_orbit.setToolTip("Smoothly sweep azimuth 360° along the stroke across time")
+        self.chk_ambi_orbit.toggled.connect(self._on_ambi_orbit_toggled)
+        ambi_l.addWidget(self.chk_ambi_orbit)
+
+        self.lbl_ambi_swatch = QtWidgets.QLabel()
+        self.lbl_ambi_swatch.setFixedSize(20, 20)
+        ambi_l.addWidget(self.lbl_ambi_swatch)
+
+        self.lbl_ambi_readout = QtWidgets.QLabel("")
+        self.lbl_ambi_readout.setStyleSheet("font-family: monospace; font-size: 10.5px; color: #b7c4db; border: none;")
+        ambi_l.addWidget(self.lbl_ambi_readout, 1)
+
+        self.ambi_bar.setVisible(False)
+        right.addWidget(self.ambi_bar)
+
         # Vertically Stacked Scrollable Viewer (both H and V scrolling for independent Zoom X / Zoom Y!)
         self.viewer_scroll = QtWidgets.QScrollArea()
         self.viewer_scroll.setWidgetResizable(False)
@@ -1968,6 +2256,75 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         self.viewer.statusHint.connect(self.status_lbl.setText)
 
         self._refresh_swatches()
+        self._sync_ambi_brush_ui(apply_color=False)
+
+    # ---- Ambisonics 3D Spatial Brush Handlers ----
+    def _set_ambi_direction(self, az_deg: float, el_deg: float, radius: float):
+        self.viewer.ambi_az_deg = float(az_deg)
+        self.viewer.ambi_el_deg = float(el_deg)
+        self.viewer.ambi_radius = float(radius)
+        self._sync_ambi_brush_ui(apply_color=True)
+
+    def _on_ambi_radar_changed(self, az_deg: float, radius: float):
+        self.viewer.ambi_az_deg = float(az_deg)
+        self.viewer.ambi_radius = float(radius)
+        self._sync_ambi_brush_ui(apply_color=True)
+
+    def _on_ambi_elev_changed(self, val: int):
+        self.viewer.ambi_el_deg = float(val)
+        if self.viewer.ambi_radius < 0.05:
+            self.viewer.ambi_radius = 1.0
+        self._sync_ambi_brush_ui(apply_color=True)
+
+    def _on_ambi_orbit_toggled(self, checked: bool):
+        self.viewer.ambi_orbit_active = bool(checked) and (self.cb_color_mode.currentText() == "ambisonics")
+        self._sync_ambi_brush_ui(apply_color=False)
+
+    def _sync_ambi_brush_ui(self, apply_color: bool = False):
+        if not hasattr(self, "ambi_bar"):
+            return
+        is_ambi = self.cb_color_mode.currentText() == "ambisonics"
+        self.ambi_bar.setVisible(is_ambi)
+        self.viewer.ambi_orbit_active = is_ambi and self.chk_ambi_orbit.isChecked()
+
+        az = self.viewer.ambi_az_deg
+        el = self.viewer.ambi_el_deg
+        rad = self.viewer.ambi_radius
+        x, y, z, col = ambi_dir_to_vec_qcolor(az, el, rad)
+
+        self.ambi_radar.set_state(az, el, rad)
+        self.sl_ambi_el.blockSignals(True)
+        self.sl_ambi_el.setValue(int(round(el)))
+        self.sl_ambi_el.blockSignals(False)
+        self.lbl_ambi_el.setText(f"Elev {int(round(el))}°")
+        self.lbl_ambi_swatch.setStyleSheet(
+            f"background: {col.name()}; border: 1px solid #6b7a94; border-radius: 3px;"
+        )
+        orbit_tag = " [360° Orbit]" if self.viewer.ambi_orbit_active else ""
+        self.lbl_ambi_readout.setText(
+            f"Az {int(round(az))}° El {int(round(el))}° | X:{x:+.2f} Y:{y:+.2f} Z:{z:+.2f} | W=auto (α){orbit_tag}"
+        )
+        if apply_color and is_ambi:
+            self.active_swatch = -1
+            self.viewer.draw_color = col
+            if self.viewer.tool in ("scrub", "eraser"):
+                self._select_tool("brush")
+            self._refresh_swatches()
+
+    def _new_ambisonics_canvas(self):
+        self._new_blank_canvas("transparent")
+        self.cb_color_mode.setCurrentText("ambisonics")
+        self.sp_threshold.setValue(0.02)
+        self.sp_gamma.setValue(1.0)
+        for i, spec in enumerate(("alpha", "r", "g", "b")):
+            self.ch_rows[i]["chk"].setChecked(True)
+            self.ch_rows[i]["cmb"].setCurrentText(spec)
+            self.ch_rows[i]["pan"].setValue(0)
+        self._set_ambi_direction(0.0, 0.0, 1.0)
+        self._select_tool("brush")
+        self.status_lbl.setText(
+            "New Ambisonics B-Format canvas — aim the 3D radar or enable 360° Orbit Stroke; W (Alpha) is auto-calculated!"
+        )
 
     @staticmethod
     def _mk_dspin(lo: float, hi: float, val: float, step: float, decimals: int) -> QtWidgets.QDoubleSpinBox:
@@ -2114,13 +2471,43 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         self.ed_fmax.setText("G6")
         self.sp_duration.setValue(30.0)
         self.sp_octave.setValue(0.0)
+        self.cb_color_mode.setCurrentText("unmix")
         self.ch_rows[0]["chk"].setChecked(True)
         self.ch_rows[0]["cmb"].setCurrentText("luma")
         for i in range(1, 4):
             self.ch_rows[i]["chk"].setChecked(False)
         self._load_file(str(pdf))
 
+    def _apply_ambisonics_demo(self):
+        svg = SCRIPT_DIR / "examples" / "ambisonics_bformat_orbit.svg"
+        if not svg.exists():
+            QtWidgets.QMessageBox.information(self, "Ambisonics Demo", "examples/ambisonics_bformat_orbit.svg not found.")
+            return
+        self.sp_x0.setValue(0.0)
+        self.sp_y0.setValue(0.0)
+        self.sp_x1.setValue(1.0)
+        self.sp_y1.setValue(1.0)
+        self.cb_polarity.setCurrentText("auto")
+        self.cb_bg.setCurrentText("white")
+        self.sp_threshold.setValue(0.02)
+        self.sp_gamma.setValue(1.0)
+        self.cb_scale.setCurrentText("notes")
+        self.ed_fmin.setText("C3")
+        self.ed_fmax.setText("C6")
+        self.sp_duration.setValue(8.0)
+        self.sp_octave.setValue(0.0)
+        self.cb_color_mode.setCurrentText("ambisonics")
+        for i, spec in enumerate(("alpha", "r", "g", "b")):
+            self.ch_rows[i]["chk"].setChecked(True)
+            self.ch_rows[i]["cmb"].setCurrentText(spec)
+            self.ch_rows[i]["pan"].setValue(0)
+        self._load_file(str(svg))
+        self.status_lbl.setText(
+            "Loaded Ambisonics B-Format demo (Alpha=W, R/G/B=X/Y/Z). Click ⚡ Synthesize!"
+        )
+
     def _preset_byra_channels(self):
+        self.cb_color_mode.setCurrentText("unmix")
         presets = ["blue", "yellow", "red", "alpha"]
         pans = [-60, -20, 20, 60]
         for i, (col, pan) in enumerate(zip(presets, pans)):
@@ -2165,7 +2552,7 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
             self._new_blank_canvas("white")
             rgba = self.viewer.get_rgba_float()
         ch_specs = [r["cmb"].currentText().strip() for r in self.ch_rows if r["chk"].isChecked() and r["cmb"].currentText().strip()]
-        if not ch_specs:
+        if self.cb_color_mode.currentText() != "ambisonics" and not ch_specs:
             QtWidgets.QMessageBox.warning(self, "No Channels", "Please enable at least one output channel.")
             return
 
@@ -2220,7 +2607,9 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
 
     def _on_synth_done(self, result: dict):
         self.last_result = result
+        is_ambisonics = bool(result.get("is_ambisonics", False))
         self.viewer.set_synth_data(result)
+        self.player.ambisonics_decode = is_ambisonics
         self.player.set_audio(result["audio"], result["sr"])
         self._sync_mixer_to_player()
 
@@ -2230,9 +2619,13 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         self.btn_exp_wav.setEnabled(True)
         self.btn_exp_png.setEnabled(True)
         self.btn_play.setText("▶ Play")
+        extra = (
+            " [B-Format decoded to stereo headphones; Export WAV saves raw FuMa W,X,Y,Z]"
+            if is_ambisonics
+            else " Draw on top panel or scrub any lower spectrogram!"
+        )
         self.status_lbl.setText(
-            f"Synthesized {result['audio'].shape[1]} ch ({result['duration']:.2f}s @ {result['sr']} Hz). "
-            "Draw on top panel or scrub any lower spectrogram!"
+            f"Synthesized {result['audio'].shape[1]} ch ({result['duration']:.2f}s @ {result['sr']} Hz).{extra}"
         )
 
     def _on_synth_error(self, msg: str):

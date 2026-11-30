@@ -27,12 +27,15 @@
         <div id="fileName" class="file-name"></div>
         <div class="grid-2">
           <button id="btnDemoCaryevschi" class="mini" title="Procedural vector reconstruction of Pedro Caryevschi's Analogías Parabolóides 1">
-            Demo: Caryevschi Score
+            Demo: Caryevschi
           </button>
           <button id="btnDemo4Ch" class="mini" title="4-channel transparent SVG (blue, yellow, red, alpha)">
             Demo: 4-Ch Colors
           </button>
         </div>
+        <button id="btnDemoAmbisonics" class="mini" title="First-Order Ambisonics B-Format (FuMa: Alpha=W omni, R=X front/back, G=Y left/right, B=Z up/down)">
+          Demo: Ambisonics B-Format (W=α, XYZ=RGB)
+        </button>
 
         <label class="field">Crop normalized (x0, y0, x1, y1)</label>
         <div class="grid-4">
@@ -122,6 +125,7 @@
                 <option value="4">4× (N/4)</option>
                 <option value="8" selected>8× (N/8)</option>
                 <option value="16">16× (N/16)</option>
+                <option value="32">32× (N/32)</option>
               </select>
             </label>
           </div>
@@ -172,6 +176,7 @@
             <select id="colorMode">
               <option value="unmix" selected>unmix (clean color separation)</option>
               <option value="raw">raw (direct RGBA channels)</option>
+              <option value="ambisonics">ambisonics B-Format (A=W, RGB=XYZ)</option>
             </select>
           </label>
           <div id="channelContainer" style="display:flex;flex-direction:column;gap:6px;"></div>
@@ -257,6 +262,7 @@
           <button id="btnNewWhite" class="mini" title="New blank white paper canvas (dark ink mode)">New White</button>
           <button id="btnNewBlack" class="mini" title="New blank dark spectrogram canvas (light mode)">New Black</button>
           <button id="btnNewTrans" class="mini" title="New transparent RGBA canvas (ideal for 4-ch color + alpha)">New Transp.</button>
+          <button id="btnNewFoa" class="mini" title="New Ambisonics B-Format canvas (draw 3D direction colors; W is auto-calculated from opacity/alpha)">New FOA</button>
           <button id="btnClearDraw" class="mini" title="Clear canvas to background">Clear</button>
           <button id="btnUndo" class="mini" title="Undo (Ctrl+Z)" disabled>↶</button>
           <button id="btnRedo" class="mini" title="Redo (Ctrl+Shift+Z)" disabled>↷</button>
@@ -325,6 +331,31 @@
             <input id="chkFollowPlayhead" type="checkbox" checked /> Follow
           </label>
         </div>
+      </div>
+
+      <!-- Ambisonics B-Format 3D Spatial Brush Bar (shown automatically in Ambisonics mode) -->
+      <div class="ambi-toolbar hidden" id="ambiToolbar">
+        <span class="ambi-badge">Ambisonics 3D Brush</span>
+        <canvas id="ambiRadar" width="60" height="60" class="ambi-radar" title="Drag to aim Azimuth (Front/Left/Back/Right) &amp; directivity (center = Omni)"></canvas>
+        <div class="draw-group">
+          <label class="draw-slider">Elev <span id="ambiElevVal">0°</span>
+            <input id="ambiElev" type="range" min="-90" max="90" step="5" value="0" />
+          </label>
+        </div>
+        <div class="draw-group" id="ambiPresetGroup">
+          <button class="mini ambi-dir-btn" data-dir="front" title="Front (+X: #ff8080)">Front</button>
+          <button class="mini ambi-dir-btn" data-dir="left" title="Left (+Y: #80ff80)">Left</button>
+          <button class="mini ambi-dir-btn" data-dir="back" title="Back (-X: #008080)">Back</button>
+          <button class="mini ambi-dir-btn" data-dir="right" title="Right (-Y: #800080)">Right</button>
+          <button class="mini ambi-dir-btn" data-dir="up" title="Zenith / Up (+Z: #8080ff)">Up</button>
+          <button class="mini ambi-dir-btn" data-dir="down" title="Nadir / Down (-Z: #808000)">Down</button>
+          <button class="mini ambi-dir-btn" data-dir="omni" title="Pure Omni (W only: #808080)">Omni</button>
+        </div>
+        <label class="draw-check" title="Smoothly orbit azimuth 360° along the stroke as you draw across time (Brush / Line / Arc / Curve)">
+          <input id="chkAmbiOrbit" type="checkbox" /> 360° Orbit Stroke
+        </label>
+        <span id="ambiSwatch" class="ambi-swatch" title="Encoded RGB spatial color (W = brush opacity / alpha auto)"></span>
+        <span id="ambiReadout" class="ambi-readout">Az 0° El 0° | X:+1.00 Y:0.00 Z:0.00 | W=auto (α)</span>
       </div>
 
       <div class="stack-scroll" id="stackScroll">

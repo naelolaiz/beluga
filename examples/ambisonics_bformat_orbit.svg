@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="840" height="420" viewBox="0 0 840 420">
+  <!--
+    Beluga — First-Order Ambisonics B-Format (FuMa: W, X, Y, Z) Graphic Score
+    RGBA Spatial Normal Encoding:
+      Alpha (A) = W (Omni sound pressure / amplitude)
+      Red   (R) = 0.5 + 0.5 * X  (Red #ff8080 = Front +X, Cyan #008080 = Back -X)
+      Green (G) = 0.5 + 0.5 * Y  (Green #80ff80 = Left +Y, Magenta #800080 = Right -Y)
+      Blue  (B) = 0.5 + 0.5 * Z  (Blue #8080ff = Up +Z, Yellow #808000 = Down -Z)
+  -->
+  <defs>
+    <!-- 360-degree horizontal azimuth orbit: Front -> Left -> Back -> Right -> Front -->
+    <linearGradient id="azOrbit" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%"   stop-color="#ff8080"/> <!-- Front (+X) -->
+      <stop offset="25%"  stop-color="#80ff80"/> <!-- Left  (+Y) -->
+      <stop offset="50%"  stop-color="#008080"/> <!-- Back  (-X) -->
+      <stop offset="75%"  stop-color="#800080"/> <!-- Right (-Y) -->
+      <stop offset="100%" stop-color="#ff8080"/> <!-- Front (+X) -->
+    </linearGradient>
+
+    <!-- Reverse azimuth orbit: Right -> Front -> Left -> Back -> Right -->
+    <linearGradient id="azCounter" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%"   stop-color="#800080"/> <!-- Right (-Y) -->
+      <stop offset="25%"  stop-color="#ff8080"/> <!-- Front (+X) -->
+      <stop offset="50%"  stop-color="#80ff80"/> <!-- Left  (+Y) -->
+      <stop offset="75%"  stop-color="#008080"/> <!-- Back  (-X) -->
+      <stop offset="100%" stop-color="#800080"/> <!-- Right (-Y) -->
+    </linearGradient>
+
+    <!-- Elevation arc: Down (-Z) -> Zenith Overhead (+Z) -> Down (-Z) -->
+    <linearGradient id="elevArc" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%"   stop-color="#808000"/> <!-- Down (-Z) -->
+      <stop offset="50%"  stop-color="#8080ff"/> <!-- Up   (+Z) -->
+      <stop offset="100%" stop-color="#808000"/> <!-- Down (-Z) -->
+    </linearGradient>
+  </defs>
+
+  <!-- 1. Main 360° horizontal orbiting wave (mid-high register) -->
+  <path d="M 30 220 Q 225 110, 420 220 T 810 220"
+        fill="none" stroke="url(#azOrbit)" stroke-width="12" stroke-linecap="round" stroke-opacity="0.95"/>
+
+  <!-- 2. Counter-orbiting lower glissando (creates vivid opposing L/R motion) -->
+  <path d="M 30 315 Q 225 365, 420 295 T 810 315"
+        fill="none" stroke="url(#azCounter)" stroke-width="10" stroke-linecap="round" stroke-opacity="0.85"/>
+
+  <!-- 3. Parabolic elevation sweep: floor (-Z) -> overhead zenith (+Z) -> floor (-Z) -->
+  <path d="M 60 365 Q 420 25, 780 365"
+        fill="none" stroke="url(#elevArc)" stroke-width="11" stroke-linecap="round" stroke-opacity="0.90"/>
+
+  <!-- 4. Anchored pure-omni (W only, neutral gray) low fundamental drone -->
+  <line x1="80" y1="392" x2="760" y2="392"
+        stroke="#808080" stroke-width="9" stroke-linecap="round" stroke-opacity="0.60"/>
+</svg>

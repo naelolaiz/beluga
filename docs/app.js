@@ -92,6 +92,15 @@
 
     // Playback tape speed (coupled speed + pitch)
     tapeSpeed: 1.0,
+
+    // Ambisonics B-Format 3D Spatial Brush (Azimuth/Elevation/Directivity -> RGB; Alpha = W auto)
+    ambi: {
+      azDeg: 0,      // 0 = Front (+X), +90 = Left (+Y), +-180 = Back (-X), -90 = Right (-Y)
+      elDeg: 0,      // -90 = Down (-Z), 0 = Horizon, +90 = Up (+Z)
+      radius: 1.0,   // 0 = pure Omni (W only, #808080), 1 = directional rim
+      orbit: false,  // true = sweep azimuth 360° along canvas X as you draw!
+      dragging: false,
+    },
   };
 
   const $ = (id) => document.getElementById(id);
@@ -119,6 +128,160 @@
   function rgbToHex(r, g, b) {
     const h = (v) => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, "0");
     return `#${h(r)}${h(g)}${h(b)}`;
+  }
+
+  // -------------------------------------------------------------------------
+  // Ambisonics B-Format 3D Spatial Brush Helpers (RGB = X/Y/Z, W = Alpha auto)
+  // -------------------------------------------------------------------------
+  function ambiDirToVecHex(azDeg, elDeg, radius = 1.0) {
+    const az = (azDeg * Math.PI) / 180;
+    const el = (elDeg * Math.PI) / 180;
+    const r = Math.max(0, Math.min(1, radius));
+    const cosEl = Math.cos(el);
+    const x = r * cosEl * Math.cos(az);
+    const y = r * cosEl * Math.sin(az);
+    const z = r * Math.sin(el);
+    const hex = rgbToHex(0.5 * (x + 1), 0.5 * (y + 1), 0.5 * (z + 1));
+    return { x, y, z, hex };
+  }
+
+  function isAmbisonicsMode() {
+    const el = $("colorMode");
+    return el && el.value === "ambisonics";
+  }
+
+  function ambiColorAtWorkX(workX) {
+    const a = state.ambi;
+    if (isAmbisonicsMode() && a.orbit && state.workCanvas && state.workCanvas.width > 1) {
+      const az = a.azDeg + (workX / state.workCanvas.width) * 360.0;
+      return ambiDirToVecHex(az, a.elDeg, Math.max(0.25, a.radius)).hex;
+    }
+    return state.draw.color;
+  }
+
+  function drawAmbisonicsRadar() {
+    const cv = $("ambiRadar");
+    if (!cv) return;
+    const ctx = cv.getContext("2d");
+    const w = cv.width, h = cv.height;
+    const cx = w * 0.5, cy = h * 0.5;
+    const rad = Math.min(cx, cy) - 4;
+
+    ctx.clearRect(0, 0, w, h);
+
+    // Background disk with subtle spatial color ring
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.fillStyle = "#1b212d";
+    ctx.fill();
+    ctx.strokeStyle = "#48556e";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Colored directional ring ticks (Front=#ff8080, Left=#80ff80, Back=#008080, Right=#800080)
+    const steps = 36;
+    for (let i = 0; i < steps; i++) {
+      const a0 = (i / steps) * 360;
+      const a1 = ((i + 1) / steps) * 360;
+      const { hex } = ambiDirToVecHex(a0, state.ambi.elDeg, 1.0);
+      // Canvas angle: Front (az=0) is TOP (-pi/2), Left (az=+90) is LEFT (-pi)
+      const c0 = -Math.PI / 2 - (a0 * Math.PI) / 180;
+      const c1 = -Math.PI / 2 - (a1 * Math.PI) / 180;
+      ctx.beginPath();
+      ctx.arc(cx, cy, rad - 1.5, c1, c0);
+      ctx.strokeStyle = hex;
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+
+    // Inner omni ring + crosshairs
+    ctx.strokeStyle = "rgba(180, 195, 220, 0.25)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad * 0.5, 0, Math.PI * 2);
+    ctx.moveTo(cx - rad + 4, cy); ctx.lineTo(cx + rad - 4, cy);
+    ctx.moveTo(cx, cy - rad + 4); ctx.lineTo(cx, cy + rad - 4);
+    ctx.stroke();
+
+    // Cardinal F/L/B/R labels
+    ctx.font = "bold 8px sans-serif";
+    ctx.fillStyle = "#c8d4ea";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("F", cx, cy - rad + 8);
+    ctx.fillText("B", cx, cy + rad - 8);
+    ctx.fillText("L", cx - rad + 8, cy);
+    ctx.fillText("R", cx + rad - 8, cy);
+
+    // Current aim vector dot
+    const { x, y, hex } = ambiDirToVecHex(state.ambi.azDeg, state.ambi.elDeg, state.ambi.radius);
+    // Screen X = -Y (Left is -screenX, Right is +screenX), Screen Y = -X (Front is -screenY)
+    const px = cx - y * (rad - 5);
+    const py = cy - x * (rad - 5);
+
+    ctx.strokeStyle = "#50f5ff";
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(px, py);
+    ctx.stroke();
+
+    ctx.fillStyle = hex;
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function syncAmbisonicsBrushUI(applyToDrawColor = false) {
+    const bar = $("ambiToolbar");
+    const active = isAmbisonicsMode();
+    if (bar) bar.classList.toggle("hidden", !active);
+
+    const { x, y, z, hex } = ambiDirToVecHex(state.ambi.azDeg, state.ambi.elDeg, state.ambi.radius);
+    if ($("ambiElev")) $("ambiElev").value = String(Math.round(state.ambi.elDeg));
+    if ($("ambiElevVal")) $("ambiElevVal").textContent = `${Math.round(state.ambi.elDeg)}°`;
+    if ($("ambiSwatch")) $("ambiSwatch").style.background = hex;
+    if ($("ambiReadout")) {
+      const f = (v) => (v >= 0 ? `+${v.toFixed(2)}` : v.toFixed(2));
+      const orbitTag = state.ambi.orbit ? " [360° Orbit]" : "";
+      $("ambiReadout").textContent =
+        `Az ${Math.round(state.ambi.azDeg)}° El ${Math.round(state.ambi.elDeg)}° | X:${f(x)} Y:${f(y)} Z:${f(z)} | W=auto (α)${orbitTag}`;
+    }
+    drawAmbisonicsRadar();
+
+    if (applyToDrawColor && active) {
+      state.draw.color = hex;
+      state.draw.activeSwatch = -1;
+      if ($("drawColorPicker")) $("drawColorPicker").value = hex;
+      updateSwatchesUI();
+      if (state.draw.tool === "scrub" || state.draw.tool === "eraser") setDrawTool("brush");
+    }
+  }
+
+  function createAmbisonicsCanvas() {
+    createBlankCanvas("transparent", 1000, 500);
+    $("colorMode").value = "ambisonics";
+    $("polarity").value = "auto";
+    $("threshold").value = "0.02";
+    $("gamma").value = "1.0";
+    const foaSpecs = ["alpha", "r", "g", "b"];
+    foaSpecs.forEach((p, i) => {
+      state.mixer[i].enabled = true;
+      state.mixer[i].spec = p;
+      state.mixer[i].pan = 0;
+    });
+    syncMixerUIFromState();
+    state.ambi.azDeg = 0;
+    state.ambi.elDeg = 0;
+    state.ambi.radius = 1.0;
+    syncAmbisonicsBrushUI(true);
+    setDrawTool("brush");
+    setStatus("New Ambisonics B-Format canvas — aim the 3D radar or enable 360° Orbit Stroke; W (Alpha) is auto-calculated!");
   }
 
   function updateSwatchesUI() {
@@ -446,6 +609,36 @@
     </svg>`;
   }
 
+  function buildAmbisonicsBFormatSvg() {
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="840" height="420" viewBox="0 0 840 420">
+      <defs>
+        <linearGradient id="azOrbit" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%"   stop-color="#ff8080"/>
+          <stop offset="25%"  stop-color="#80ff80"/>
+          <stop offset="50%"  stop-color="#008080"/>
+          <stop offset="75%"  stop-color="#800080"/>
+          <stop offset="100%" stop-color="#ff8080"/>
+        </linearGradient>
+        <linearGradient id="azCounter" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%"   stop-color="#800080"/>
+          <stop offset="25%"  stop-color="#ff8080"/>
+          <stop offset="50%"  stop-color="#80ff80"/>
+          <stop offset="75%"  stop-color="#008080"/>
+          <stop offset="100%" stop-color="#800080"/>
+        </linearGradient>
+        <linearGradient id="elevArc" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%"   stop-color="#808000"/>
+          <stop offset="50%"  stop-color="#8080ff"/>
+          <stop offset="100%" stop-color="#808000"/>
+        </linearGradient>
+      </defs>
+      <path d="M 30 220 Q 225 110, 420 220 T 810 220" fill="none" stroke="url(#azOrbit)" stroke-width="12" stroke-linecap="round" stroke-opacity="0.95"/>
+      <path d="M 30 315 Q 225 365, 420 295 T 810 315" fill="none" stroke="url(#azCounter)" stroke-width="10" stroke-linecap="round" stroke-opacity="0.85"/>
+      <path d="M 60 365 Q 420 25, 780 365" fill="none" stroke="url(#elevArc)" stroke-width="11" stroke-linecap="round" stroke-opacity="0.90"/>
+      <line x1="80" y1="392" x2="760" y2="392" stroke="#808080" stroke-width="9" stroke-linecap="round" stroke-opacity="0.60"/>
+    </svg>`;
+  }
+
   function loadImageFromBlobOrUrl(url, label, revokeAfter = false, bgMode = "white") {
     return new Promise((resolve, reject) => {
       const img = new Image();
@@ -546,7 +739,7 @@
     state.draw.currPt = null;
   }
 
-  function configureStrokeStyle(ctx, isEraser = false) {
+  function configureStrokeStyle(ctx, isEraser = false, overrideColor = null) {
     const d = state.draw;
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
@@ -564,15 +757,66 @@
         ctx.strokeStyle = state.canvasBgMode === "black" ? "#000000" : "#ffffff";
       }
     } else {
+      const col = overrideColor || d.color;
       ctx.globalCompositeOperation = "source-over";
       ctx.globalAlpha = d.opacity;
-      ctx.strokeStyle = d.color;
+      ctx.strokeStyle = col;
       if (d.softness > 0) {
-        ctx.shadowColor = d.color;
+        ctx.shadowColor = col;
         ctx.shadowBlur = d.softness * 1.6;
       } else {
         ctx.shadowBlur = 0;
       }
+    }
+  }
+
+  function strokeLineWork(ctx, p0, p1) {
+    if (isAmbisonicsMode() && state.ambi.orbit) {
+      const steps = 48;
+      for (let i = 0; i < steps; i++) {
+        const t0 = i / steps;
+        const t1 = (i + 1) / steps;
+        const x0 = p0.x + t0 * (p1.x - p0.x);
+        const y0 = p0.y + t0 * (p1.y - p0.y);
+        const x1 = p0.x + t1 * (p1.x - p0.x);
+        const y1 = p0.y + t1 * (p1.y - p0.y);
+        configureStrokeStyle(ctx, false, ambiColorAtWorkX(0.5 * (x0 + x1)));
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        ctx.stroke();
+      }
+    } else {
+      configureStrokeStyle(ctx, false);
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.lineTo(p1.x, p1.y);
+      ctx.stroke();
+    }
+  }
+
+  function strokeQuadWork(ctx, p0, ctrl, p2) {
+    if (isAmbisonicsMode() && state.ambi.orbit) {
+      const steps = 64;
+      let prevX = p0.x, prevY = p0.y;
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        const mt = 1 - t;
+        const nx = mt * mt * p0.x + 2 * mt * t * ctrl.x + t * t * p2.x;
+        const ny = mt * mt * p0.y + 2 * mt * t * ctrl.y + t * t * p2.y;
+        configureStrokeStyle(ctx, false, ambiColorAtWorkX(0.5 * (prevX + nx)));
+        ctx.beginPath();
+        ctx.moveTo(prevX, prevY);
+        ctx.lineTo(nx, ny);
+        ctx.stroke();
+        prevX = nx; prevY = ny;
+      }
+    } else {
+      configureStrokeStyle(ctx, false);
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.quadraticCurveTo(ctrl.x, ctrl.y, p2.x, p2.y);
+      ctx.stroke();
     }
   }
 
@@ -662,8 +906,10 @@
       return;
     }
     if (state.synthRunning) return;
+    const colorMode = $("colorMode").value;
+    const isAmbisonics = colorMode === "ambisonics";
     const { specs, activeIndices } = getActiveChannelSpecs();
-    if (specs.length === 0) {
+    if (!isAmbisonics && specs.length === 0) {
       setStatus("Enable at least one output channel.");
       return;
     }
@@ -709,35 +955,54 @@
       const equalLoudness = $("equalLoudness").checked;
       const normMode = $("normMode").value;
 
-      setStatus(`Extracting ${specs.length} channel(s): ${specs.join(", ")}…`);
-      await yieldUI();
+      let channels = [];
+      let labels = [];
+      let usedActiveIndices = activeIndices;
 
-      const { maps, labels } = DSP.extractChannelMaps(
-        imgData.data, c.width, c.height, specs,
-        {
-          polarity: $("polarity").value,
-          bg: $("bgColor").value,
-          colorMode: $("colorMode").value,
-        }
-      );
-
-      const channels = [];
-      for (let i = 0; i < maps.length; i++) {
-        setStatus(`Synthesizing Ch ${i + 1}/${maps.length} [${labels[i]}] via IFFT (Griffin-Lim ${glIters} iters)…`);
+      if (isAmbisonics) {
+        setStatus(`Synthesizing phase-coherent Ambisonics B-Format [W=Alpha, X=R, Y=G, Z=B] (Griffin-Lim ${glIters} iters)…`);
         await yieldUI();
-        const stft = DSP.mapImageToStftMag(maps[i], c.width, c.height, {
-          sr, nFft, hop, duration: baseDuration, scale, fminHz, fmaxHz,
-          threshold, gamma, blurPx, equalLoudness, timbre, spectralTilt,
-          timeScale, pitchScale, pitchAnchor, freqShiftHz, reverseTime, invertPitch, timeShift, shear,
+        const foa = DSP.synthesizeAmbisonicsBFormat(imgData.data, c.width, c.height, {
+          sr, nFft, hop, duration: baseDuration, timeScale, scale, fminHz, fmaxHz,
+          threshold, gamma, blurPx, equalLoudness, timbre, spectralTilt, phase, iters: glIters,
+          pitchScale, pitchAnchor, freqShiftHz, reverseTime, invertPitch, timeShift, shear,
         });
-        const sig = DSP.griffinLimSynthesize(stft.mag, stft.nFrames, nFft, hop, stft.nSamples, {
-          phase, iters: glIters, seed: 100 + i,
-        });
-        channels.push(sig);
+        channels = foa.channels;
+        labels = foa.labels;
+        usedActiveIndices = [0, 1, 2, 3];
+      } else {
+        setStatus(`Extracting ${specs.length} channel(s): ${specs.join(", ")}…`);
+        await yieldUI();
+
+        const extracted = DSP.extractChannelMaps(
+          imgData.data, c.width, c.height, specs,
+          {
+            polarity: $("polarity").value,
+            bg: $("bgColor").value,
+            colorMode,
+          }
+        );
+        labels = extracted.labels;
+
+        for (let i = 0; i < extracted.maps.length; i++) {
+          setStatus(`Synthesizing Ch ${i + 1}/${extracted.maps.length} [${labels[i]}] via IFFT (Griffin-Lim ${glIters} iters)…`);
+          await yieldUI();
+          const stft = DSP.mapImageToStftMag(extracted.maps[i], c.width, c.height, {
+            sr, nFft, hop, duration: baseDuration, scale, fminHz, fmaxHz,
+            threshold, gamma, blurPx, equalLoudness, timbre, spectralTilt,
+            timeScale, pitchScale, pitchAnchor, freqShiftHz, reverseTime, invertPitch, timeShift, shear,
+          });
+          const sig = DSP.griffinLimSynthesize(stft.mag, stft.nFrames, nFft, hop, stft.nSamples, {
+            phase, iters: glIters, seed: 100 + i,
+          });
+          channels.push(sig);
+        }
       }
 
+      // Always global-normalize Ambisonics so exact W:X:Y:Z spatial ratios are preserved!
+      const effNorm = isAmbisonics ? "global" : normMode;
       const targetPeak = Math.pow(10, -1 / 20);
-      if (normMode === "per-channel") {
+      if (effNorm === "per-channel") {
         for (const sig of channels) {
           let pk = 0;
           for (let i = 0; i < sig.length; i++) pk = Math.max(pk, Math.abs(sig[i]));
@@ -762,9 +1027,9 @@
       const specCanvases = [];
       const rmsDbs = [];
       for (let i = 0; i < channels.length; i++) {
-        setStatus(`Rendering spectrogram for Ch ${i + 1}/${channels.length} [${labels[i]}]…`);
+        setStatus(`Rendering spectrogram for Ch ${i + 1}/${channels.length} [${labels[i]}] (N=${nFft})…`);
         await yieldUI();
-        const sp = DSP.computeSpectrogramImage(channels[i], sr, nFft, hop, scale, fminHz, fmaxHz, 220, 60);
+        const sp = DSP.computeSpectrogramImage(channels[i], sr, nFft, hop, scale, fminHz, fmaxHz, 512, 60);
         const sc = document.createElement("canvas");
         sc.width = sp.width;
         sc.height = sp.height;
@@ -774,7 +1039,8 @@
       }
 
       state.synthResult = {
-        channels, labels, activeIndices, sr, duration, scale, fminHz, fmaxHz, specCanvases, rmsDbs,
+        channels, labels, activeIndices: usedActiveIndices, isAmbisonics,
+        sr, nFft, hop, duration, scale, fminHz, fmaxHz, specCanvases, rmsDbs,
       };
       state.playOffsetSec = 0;
       state.cursorTime = 0;
@@ -785,7 +1051,10 @@
       $("btnExportPng").disabled = false;
       updateTimecode(0, duration);
       renderStackCanvas();
-      setStatus(`Synthesized ${channels.length} ch (${duration.toFixed(1)}s @ ${sr} Hz). Press Space or ▶ Play!`);
+      const dfHz = (sr / nFft).toFixed(2);
+      const winMs = ((nFft / sr) * 1000).toFixed(0);
+      const extra = isAmbisonics ? " [B-Format stereo monitor; Export WAV saves raw FuMa W,X,Y,Z]" : "";
+      setStatus(`Synthesized ${channels.length} ch (${duration.toFixed(1)}s @ ${sr} Hz, N=${nFft}, Δf=${dfHz} Hz, win=${winMs} ms).${extra}`);
     } catch (err) {
       console.error(err);
       setStatus(`Error: ${err.message}`);
@@ -839,15 +1108,29 @@
     state.activeNodes = [];
   }
 
+  // FuMa B-Format [W, X, Y, Z] -> stereo cardioid monitor matrix [gainL, gainR]
+  const BFORMAT_STEREO_MATRIX = [
+    [0.7071,  0.7071], // W (Omni)
+    [0.25,    0.25],   // X (Front/Back cardioid bias)
+    [0.65,   -0.65],   // Y (Left + / Right -)
+    [0.12,    0.12],   // Z (subtle elevation cue on stereo monitor)
+  ];
+
   function startPlayback(offsetSec = state.playOffsetSec) {
     if (!state.synthResult) return;
     ensureAudioContext();
     clearActiveNodes();
 
-    const { channels, sr, duration, activeIndices } = state.synthResult;
+    const { channels, sr, duration, activeIndices, isAmbisonics } = state.synthResult;
     const startAt = offsetSec >= duration - 0.02 ? 0 : Math.max(0, offsetSec);
     const anySolo = activeIndices.some((idx) => state.mixer[idx].solo);
     const t0 = state.audioCtx.currentTime + 0.015;
+
+    let merger = null;
+    if (isAmbisonics) {
+      merger = state.audioCtx.createChannelMerger(2);
+      merger.connect(state.masterGainNode);
+    }
 
     state.activeNodes = channels.map((sig, c) => {
       const buf = state.audioCtx.createBuffer(1, sig.length, sr);
@@ -863,7 +1146,15 @@
       gain.gain.value = on ? ch.gain : 0.0;
 
       let panner = null;
-      if (state.audioCtx.createStereoPanner) {
+      if (isAmbisonics && merger && c < 4) {
+        // Real phase-accurate B-Format stereo cardioid decode (negative gain on R for Y!)
+        const [mL, mR] = BFORMAT_STEREO_MATRIX[c];
+        const gL = state.audioCtx.createGain(); gL.gain.value = mL;
+        const gR = state.audioCtx.createGain(); gR.gain.value = mR;
+        src.connect(gain);
+        gain.connect(gL); gL.connect(merger, 0, 0);
+        gain.connect(gR); gR.connect(merger, 0, 1);
+      } else if (state.audioCtx.createStereoPanner) {
         panner = state.audioCtx.createStereoPanner();
         panner.pan.value = ch.pan;
         src.connect(gain);
@@ -1050,6 +1341,10 @@
 
   function badgeColorCss(label) {
     const l = label.toLowerCase();
+    if (l.startsWith("w (")) return "#e6ebf5";
+    if (l.startsWith("x (")) return "#ff7070";
+    if (l.startsWith("y (")) return "#6be088";
+    if (l.startsWith("z (")) return "#6ba8ff";
     const rgb = DSP.NAMED_COLORS[l] || DSP.parseHexColor(l);
     if (!rgb) return "#d4dce8";
     const r = Math.round(Math.min(1, 0.35 + 0.65 * rgb[0]) * 255);
@@ -1320,7 +1615,8 @@
         const c = idx - 1;
         const lbl = res.labels[c];
         ctx.fillStyle = badgeColorCss(lbl);
-        ctx.fillText(`Channel ${c + 1} [${lbl}]  —  Synthesized Spectrogram (RMS ${res.rmsDbs[c].toFixed(1)} dBFS)`, titleX, py - 6);
+        const fftTag = res.nFft ? `  [N=${res.nFft}, Δf=${(res.sr / res.nFft).toFixed(2)} Hz]` : "";
+        ctx.fillText(`Channel ${c + 1} [${lbl}]  —  Spectrogram (RMS ${res.rmsDbs[c].toFixed(1)} dBFS)${fftTag}`, titleX, py - 6);
         ctx.drawImage(res.specCanvases[c], plotX, py, plotW, panelH);
       }
 
@@ -1566,7 +1862,7 @@
         // Stamp initial dot so a single click draws a clean note/dot
         const ctx = state.workCanvas.getContext("2d");
         ctx.save();
-        configureStrokeStyle(ctx, d.tool === "eraser");
+        configureStrokeStyle(ctx, d.tool === "eraser", d.tool === "brush" ? ambiColorAtWorkX(pt.x) : null);
         ctx.beginPath();
         ctx.moveTo(pt.x, pt.y);
         ctx.lineTo(pt.x + 0.01, pt.y + 0.01);
@@ -1592,11 +1888,7 @@
           const p0 = d.curveP0, p2 = d.curveP2, ctrl = pt;
           cancelPendingCurve();
           commitGeometryToWorkCanvas((ctx) => {
-            configureStrokeStyle(ctx, false);
-            ctx.beginPath();
-            ctx.moveTo(p0.x, p0.y);
-            ctx.quadraticCurveTo(ctrl.x, ctrl.y, p2.x, p2.y);
-            ctx.stroke();
+            strokeQuadWork(ctx, p0, ctrl, p2);
           });
           setStatus("Parabolic curve committed.");
         }
@@ -1661,7 +1953,7 @@
         const mid = { x: 0.5 * (d.lastPt.x + pt.x), y: 0.5 * (d.lastPt.y + pt.y) };
         const ctx = state.workCanvas.getContext("2d");
         ctx.save();
-        configureStrokeStyle(ctx, d.tool === "eraser");
+        configureStrokeStyle(ctx, d.tool === "eraser", d.tool === "brush" ? ambiColorAtWorkX(mid.x) : null);
         ctx.beginPath();
         ctx.moveTo(d.midPt.x, d.midPt.y);
         ctx.quadraticCurveTo(d.lastPt.x, d.lastPt.y, mid.x, mid.y);
@@ -1711,11 +2003,7 @@
         d.startPt = null;
         d.currPt = null;
         commitGeometryToWorkCanvas((ctx) => {
-          configureStrokeStyle(ctx, false);
-          ctx.beginPath();
-          ctx.moveTo(p0.x, p0.y);
-          ctx.lineTo(p1.x, p1.y);
-          ctx.stroke();
+          strokeLineWork(ctx, p0, p1);
         });
       } else if (d.tool === "arc" && d.isDrawing && d.startPt) {
         const p0 = d.startPt;
@@ -1725,11 +2013,7 @@
         d.startPt = null;
         d.currPt = null;
         commitGeometryToWorkCanvas((ctx) => {
-          configureStrokeStyle(ctx, false);
-          ctx.beginPath();
-          ctx.moveTo(p0.x, p0.y);
-          ctx.quadraticCurveTo(ctrl.x, ctrl.y, p1.x, p1.y);
-          ctx.stroke();
+          strokeQuadWork(ctx, p0, ctrl, p1);
         });
       } else if (d.tool === "curve" && d.curveStage === 1 && d.curveP0) {
         d.curveP2 = pt || d.currPt;
@@ -1818,9 +2102,65 @@
     $("btnNewWhite").addEventListener("click", () => createBlankCanvas("white"));
     $("btnNewBlack").addEventListener("click", () => createBlankCanvas("black"));
     $("btnNewTrans").addEventListener("click", () => createBlankCanvas("transparent"));
+    $("btnNewFoa").addEventListener("click", () => createAmbisonicsCanvas());
     $("btnClearDraw").addEventListener("click", clearWorkCanvas);
     $("btnUndo").addEventListener("click", undoDraw);
     $("btnRedo").addEventListener("click", redoDraw);
+
+    // Ambisonics 3D Spatial Brush controls (RGB = X/Y/Z direction, W = Alpha auto-calculated)
+    $("colorMode").addEventListener("change", () => {
+      syncAmbisonicsBrushUI(isAmbisonicsMode());
+    });
+    const updateRadarFromEvent = (ev) => {
+      const cv = $("ambiRadar");
+      const rect = cv.getBoundingClientRect();
+      const cx = rect.width * 0.5;
+      const cy = rect.height * 0.5;
+      const rad = Math.max(1, Math.min(cx, cy) - 5);
+      const sx = (ev.clientX - rect.left - cx) / rad; // right = +sx, left = -sx
+      const sy = (ev.clientY - rect.top - cy) / rad;  // down = +sy, up = -sy
+      const x = -sy; // Front (+X) is UP (-sy)
+      const y = -sx; // Left (+Y) is LEFT (-sx)
+      const r = Math.min(1.0, Math.hypot(x, y));
+      state.ambi.radius = r < 0.12 ? 0.0 : r;
+      if (r >= 0.05) state.ambi.azDeg = (Math.atan2(y, x) * 180) / Math.PI;
+      syncAmbisonicsBrushUI(true);
+    };
+    const radar = $("ambiRadar");
+    radar.addEventListener("pointerdown", (ev) => {
+      state.ambi.dragging = true;
+      radar.setPointerCapture(ev.pointerId);
+      updateRadarFromEvent(ev);
+    });
+    radar.addEventListener("pointermove", (ev) => {
+      if (state.ambi.dragging) updateRadarFromEvent(ev);
+    });
+    radar.addEventListener("pointerup", () => { state.ambi.dragging = false; });
+    radar.addEventListener("pointercancel", () => { state.ambi.dragging = false; });
+
+    $("ambiElev").addEventListener("input", () => {
+      state.ambi.elDeg = parseFloat($("ambiElev").value) || 0;
+      if (state.ambi.radius < 0.05) state.ambi.radius = 1.0;
+      syncAmbisonicsBrushUI(true);
+    });
+    $("chkAmbiOrbit").addEventListener("change", () => {
+      state.ambi.orbit = $("chkAmbiOrbit").checked;
+      syncAmbisonicsBrushUI(false);
+    });
+    document.querySelectorAll("#ambiPresetGroup .ambi-dir-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const dir = btn.dataset.dir;
+        if (dir === "front") { state.ambi.azDeg = 0; state.ambi.elDeg = 0; state.ambi.radius = 1.0; }
+        else if (dir === "left") { state.ambi.azDeg = 90; state.ambi.elDeg = 0; state.ambi.radius = 1.0; }
+        else if (dir === "back") { state.ambi.azDeg = 180; state.ambi.elDeg = 0; state.ambi.radius = 1.0; }
+        else if (dir === "right") { state.ambi.azDeg = -90; state.ambi.elDeg = 0; state.ambi.radius = 1.0; }
+        else if (dir === "up") { state.ambi.azDeg = 0; state.ambi.elDeg = 90; state.ambi.radius = 1.0; }
+        else if (dir === "down") { state.ambi.azDeg = 0; state.ambi.elDeg = -90; state.ambi.radius = 1.0; }
+        else if (dir === "omni") { state.ambi.azDeg = 0; state.ambi.elDeg = 0; state.ambi.radius = 0.0; }
+        syncAmbisonicsBrushUI(true);
+      });
+    });
+    syncAmbisonicsBrushUI(false);
 
     // Drawing tool buttons
     document.querySelectorAll("#toolGroup .tool-btn").forEach((btn) => {
@@ -1874,6 +2214,8 @@
       $("fmax").value = "G6";
       $("duration").value = "15";
       $("octaveShift").value = "0"; $("octaveVal").textContent = "0.00";
+      $("colorMode").value = "unmix";
+      syncAmbisonicsBrushUI(false);
       state.mixer[0].enabled = true; state.mixer[0].spec = "luma"; state.mixer[0].pan = 0;
       for (let i = 1; i < 4; i++) state.mixer[i].enabled = false;
       syncMixerUIFromState();
@@ -1901,13 +2243,41 @@
       });
       syncMixerUIFromState();
       selectSwatch(0);
+      $("colorMode").value = "unmix";
+      syncAmbisonicsBrushUI(false);
       await loadSvgText(build4ChColorSvg(), "4ch_blue_yellow_red_alpha.svg", "transparent");
+      await runSynthesis();
+    });
+
+    $("btnDemoAmbisonics").addEventListener("click", async () => {
+      $("cropX0").value = "0"; $("cropY0").value = "0"; $("cropX1").value = "1"; $("cropY1").value = "1";
+      $("polarity").value = "auto";
+      $("bgColor").value = "white";
+      $("threshold").value = "0.02";
+      $("gamma").value = "1.0";
+      $("scaleMode").value = "notes";
+      $("fmin").value = "C3";
+      $("fmax").value = "C6";
+      $("duration").value = "8";
+      $("octaveShift").value = "0"; $("octaveVal").textContent = "0.00";
+      $("colorMode").value = "ambisonics";
+      const foaSpecs = ["alpha", "r", "g", "b"];
+      foaSpecs.forEach((p, i) => {
+        state.mixer[i].enabled = true;
+        state.mixer[i].spec = p;
+        state.mixer[i].pan = 0;
+      });
+      syncMixerUIFromState();
+      syncAmbisonicsBrushUI(true);
+      await loadSvgText(buildAmbisonicsBFormatSvg(), "ambisonics_bformat_orbit.svg", "transparent");
       await runSynthesis();
     });
 
     $("btnPresetBYRA").addEventListener("click", (e) => {
       e.preventDefault();
       e.stopPropagation();
+      $("colorMode").value = "unmix";
+      syncAmbisonicsBrushUI(false);
       const presets = ["blue", "yellow", "red", "alpha"];
       const pans = [-0.6, -0.2, 0.2, 0.6];
       presets.forEach((p, i) => {
