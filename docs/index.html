@@ -235,8 +235,13 @@
           <button id="btnExportWav" disabled>Export WAV</button>
           <button id="btnExportPng" disabled>Export Spec PNG</button>
         </div>
+        <button id="btnExportDrawPng" disabled>Export Drawing PNG</button>
         <div class="grid-2">
-          <button id="btnExportDrawPng" disabled>Export Drawing PNG</button>
+          <select id="videoPlots" title="Select which plot(s) to include in exported video">
+            <option value="both" selected>Video: Both Plots</option>
+            <option value="image">Video: Input Image</option>
+            <option value="spectrogram">Video: Spectrogram</option>
+          </select>
           <button id="btnExportVideo" disabled title="Export synchronized MP4 video with moving playback cursor and rendered audio">Export MP4</button>
         </div>
       </div>

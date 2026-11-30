@@ -2003,16 +2003,23 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         row_exp.addWidget(self.btn_exp_png)
         sb.addLayout(row_exp)
 
-        row_exp2 = QtWidgets.QHBoxLayout()
         self.btn_exp_draw = QtWidgets.QPushButton("Export Drawing PNG…")
         self.btn_exp_draw.clicked.connect(self._export_drawing_png)
+        sb.addWidget(self.btn_exp_draw)
+
+        row_exp_vid = QtWidgets.QHBoxLayout()
+        self.cb_video_plots = QtWidgets.QComboBox()
+        self.cb_video_plots.addItem("Video: Both Plots", "both")
+        self.cb_video_plots.addItem("Video: Input Image", "image")
+        self.cb_video_plots.addItem("Video: Spectrogram", "spectrogram")
+        self.cb_video_plots.setToolTip("Select which plot(s) to include in exported video")
         self.btn_exp_vid = QtWidgets.QPushButton("Export Video…")
         self.btn_exp_vid.setToolTip("Export synchronized MP4 / WebM video with moving playback cursor via ffmpeg")
         self.btn_exp_vid.setEnabled(False)
         self.btn_exp_vid.clicked.connect(self._export_video)
-        row_exp2.addWidget(self.btn_exp_draw)
-        row_exp2.addWidget(self.btn_exp_vid)
-        sb.addLayout(row_exp2)
+        row_exp_vid.addWidget(self.cb_video_plots, 1)
+        row_exp_vid.addWidget(self.btn_exp_vid, 1)
+        sb.addLayout(row_exp_vid)
         sb.addStretch(1)
 
         # ---- RIGHT AREA (Transport + Drawing Toolbar + Vertically Stacked Viewer) ----
@@ -2954,8 +2961,10 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         rgba = self.viewer.get_rgba_float()
         if rgba is None:
             rgba = r["rgba"]
+        video_plots = str(self.cb_video_plots.currentData() or "both")
 
         self.btn_exp_vid.setEnabled(False)
+        self.cb_video_plots.setEnabled(False)
         self.status_lbl.setText("Starting ffmpeg video export…")
         kwargs = {
             "rgba": rgba,
@@ -2975,6 +2984,7 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
             "rms_dbs": r["rms_dbs"],
             "fps": 30,
             "width": 1280,
+            "plots": video_plots,
         }
         self.video_worker = VideoExportWorker(kwargs)
         self.video_worker.progress.connect(self.status_lbl.setText)
@@ -2984,10 +2994,12 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
 
     def _on_video_export_done(self, path: str):
         self.btn_exp_vid.setEnabled(True)
+        self.cb_video_plots.setEnabled(True)
         self.status_lbl.setText(f"Exported synchronized video: {path}")
 
     def _on_video_export_error(self, msg: str):
         self.btn_exp_vid.setEnabled(True)
+        self.cb_video_plots.setEnabled(True)
         self.status_lbl.setText(f"Video export error: {msg}")
         QtWidgets.QMessageBox.critical(self, "Video Export Error", msg)
 

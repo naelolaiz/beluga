@@ -1337,7 +1337,7 @@ def mix_audio_to_stereo(audio: np.ndarray, is_ambisonics: bool = False) -> np.nd
 
 
 def export_video_ffmpeg(
-    rgba: np.ndarray,
+    rgba: Optional[np.ndarray],
     audio: np.ndarray,
     sr: int,
     labels: List[str],
@@ -1354,16 +1354,27 @@ def export_video_ffmpeg(
     rms_dbs: Optional[List[float]] = None,
     fps: int = 30,
     width: int = 1280,
+    plots: str = "both",
     progress_cb=None,
 ) -> None:
     """
-    Export a synchronized video (.mp4 / .webm / .mkv) showing the original/drawn score
-    stacked above per-channel spectrograms with a smooth glowing cyan playhead sweeping
-    in exact sync with the synthesized audio, encoded via ffmpeg.
+    Export a synchronized video (.mp4 / .webm / .mkv) showing the original/drawn score,
+    per-channel spectrograms, or both stacked together with a smooth glowing cyan playhead
+    sweeping in exact sync with the synthesized audio, encoded via ffmpeg.
+
+    plots: 'both' (score + spectrograms), 'image' (input image only), or 'spectrogram' (spectrograms only).
     """
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         raise RuntimeError("ffmpeg was not found in PATH. Please install ffmpeg to export video.")
+
+    plots = str(plots).strip().lower()
+    if plots not in ("both", "image", "spectrogram"):
+        raise ValueError(f"Unsupported video plots mode: {plots!r}. Choose 'both', 'image', or 'spectrogram'.")
+    include_image = plots in ("both", "image")
+    include_spec = plots in ("both", "spectrogram")
+    if include_image and rgba is None:
+        raise ValueError("Input image RGBA array is required when video plots includes 'image'.")
 
     if audio.ndim == 1:
         audio = audio[:, None]
@@ -1374,17 +1385,13 @@ def export_video_ffmpeg(
     # Ensure even width (required by yuv420p / H.264)
     W = max(640, int(width) & ~1)
 
-    # Compute per-channel spectrograms if not pre-supplied
-    if spec_rgbs is None or rms_dbs is None or len(spec_rgbs) != n_ch:
-        spec_rgbs = []
-        rms_dbs = []
+    panel_entries: List[Tuple[str, Optional[int]]] = []
+    if include_image:
+        panel_entries.append(("image", None))
+    if include_spec:
         for c in range(n_ch):
-            rgb, rms_db = _render_magma_spec_rgb(
-                audio[:, c], sr=sr, n_fft=n_fft, hop=hop,
-                scale=scale, fmin_hz=fmin_hz, fmax_hz=fmax_hz, out_h=512,
-            )
-            spec_rgbs.append(rgb)
-            rms_dbs.append(rms_db)
+            panel_entries.append(("spec", c))
+    n_panels = len(panel_entries)
 
     # Compute layout geometry (always even total height for yuv420p!)
     top_bar = 38
@@ -1395,12 +1402,33 @@ def export_video_ffmpeg(
     bottom_axis = 30
     plot_x = left_m
     plot_w = W - left_m - right_m
-    n_panels = 1 + n_ch
 
-    # Target crisp 16:9-friendly panel heights based on channel count
-    panel_h = 260 if n_ch == 1 else (195 if n_ch == 2 else (155 if n_ch == 3 else 132))
+    # Target crisp 16:9-friendly panel heights based on visible panel count
+    if n_panels == 1:
+        panel_h = 560
+    elif n_panels == 2:
+        panel_h = 260
+    elif n_panels == 3:
+        panel_h = 195
+    elif n_panels == 4:
+        panel_h = 155
+    else:
+        panel_h = 132
     H_raw = top_bar + n_panels * (header_h + panel_h) + (n_panels - 1) * gap + bottom_axis + 8
     H = H_raw + (H_raw % 2)  # exact even height
+
+    # Compute per-channel spectrograms if needed and not pre-supplied
+    if include_spec and (spec_rgbs is None or rms_dbs is None or len(spec_rgbs) != n_ch):
+        spec_rgbs = []
+        rms_dbs = []
+        spec_out_h = max(512, panel_h)
+        for c in range(n_ch):
+            rgb, rms_db = _render_magma_spec_rgb(
+                audio[:, c], sr=sr, n_fft=n_fft, hop=hop,
+                scale=scale, fmin_hz=fmin_hz, fmax_hz=fmax_hz, out_h=spec_out_h,
+            )
+            spec_rgbs.append(rgb)
+            rms_dbs.append(rms_db)
 
     # Build static backdrop once with PIL
     bg = Image.new("RGB", (W, H), (22, 24, 29))
@@ -1422,10 +1450,11 @@ def export_video_ffmpeg(
 
     panel_ys: List[int] = []
     cur_y = top_bar + 6
-    for idx in range(n_panels):
+    for kind, ch_idx in panel_entries:
         py = cur_y + header_h
         panel_ys.append(py)
-        if idx == 0:
+        if kind == "image":
+            assert rgba is not None
             draw.text((plot_x, py - 17), f"Score / Canvas ({title})", fill=(220, 226, 238), font=font_hdr)
             # Composite RGBA over checkerboard (visible when transparent)
             rgba_u8 = np.clip(np.round(rgba * 255.0), 0, 255).astype(np.uint8)
@@ -1438,7 +1467,8 @@ def export_video_ffmpeg(
             comp = Image.alpha_composite(chk_im, src_im).convert("RGB")
             bg.paste(comp, (plot_x, py))
         else:
-            c = idx - 1
+            assert ch_idx is not None and spec_rgbs is not None and rms_dbs is not None
+            c = ch_idx
             hdr_col = _label_rgb_tuple(labels[c])
             hdr_txt = f"Channel {c + 1} [{labels[c]}]  —  Spectrogram (RMS {rms_dbs[c]:.1f} dBFS)  [N={n_fft}, Δf={df_hz:.2f} Hz]"
             draw.text((plot_x, py - 17), hdr_txt, fill=hdr_col, font=font_hdr)
@@ -1627,6 +1657,7 @@ def synthesize_image_to_audio(
     video_path: Optional[str] = None,
     video_fps: int = 30,
     video_width: int = 1280,
+    video_plots: str = "both",
 ) -> Tuple[np.ndarray, int, List[str]]:
     """
     Full pipeline: load image/SVG/PDF -> extract color/alpha channels -> map to STFT ->
@@ -1740,12 +1771,12 @@ def synthesize_image_to_audio(
 
     if video_path is not None:
         vid_out = Path(video_path)
-        print(f"      Rendering synchronized video via ffmpeg ({video_fps} fps, {video_width}px): {vid_out} ...")
+        print(f"      Rendering synchronized video via ffmpeg ({video_fps} fps, {video_width}px, plots={video_plots}): {vid_out} ...")
         export_video_ffmpeg(
             rgba=rgba, audio=audio, sr=sr, labels=labels, out_video=vid_out,
             scale=scale, fmin_hz=fmin_hz, fmax_hz=fmax_hz, n_fft=n_fft, hop=hop,
             title=in_path.name, is_ambisonics=(color_mode == "ambisonics"),
-            fps=video_fps, width=video_width,
+            fps=video_fps, width=video_width, plots=video_plots,
         )
         print(f"      Wrote synchronized video: {vid_out}")
 
@@ -1873,6 +1904,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Optional synchronized video export path (.mp4 or .webm) rendered via ffmpeg with moving playhead cursor")
     p.add_argument("--video-fps", type=int, default=30, help="Frame rate for --video export (default: 30)")
     p.add_argument("--video-width", type=int, default=1280, help="Pixel width for --video export (default: 1280)")
+    p.add_argument("--video-plots", choices=["both", "image", "spectrogram"], default="both",
+                   help="Which plot(s) to include in --video export: 'both' (input image + spectrograms), "
+                        "'image' (input image only), or 'spectrogram' (spectrograms only). Default: both")
     return p
 
 
@@ -1935,6 +1969,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         video_path=args.video,
         video_fps=args.video_fps,
         video_width=args.video_width,
+        video_plots=args.video_plots,
     )
     return 0
 

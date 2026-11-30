@@ -1535,7 +1535,7 @@
     }
   }
 
-  function renderStackCanvas(targetCanvas = $("stackCanvas"), forceWidth = null, overrideCursorTime = null) {
+  function renderStackCanvas(targetCanvas = $("stackCanvas"), forceWidth = null, overrideCursorTime = null, plotMode = "both") {
     const scroll = $("stackScroll");
     const viewW = Math.max(460, scroll.clientWidth - 28);
     const leftM = 62;
@@ -1551,12 +1551,21 @@
     const cssW = (leftM + plotW + rightM) & ~1;
     const dpr = forceWidth ? 1 : (window.devicePixelRatio || 1);
 
-    const hasOrig = !!state.workCanvas;
+    const mode = (plotMode === "image" || plotMode === "spectrogram") ? plotMode : "both";
+    const includeOrig = !!state.workCanvas && (mode === "both" || mode === "image");
     const res = state.synthResult;
-    const nSpec = res ? res.specCanvases.length : 0;
-    const nPanels = (hasOrig ? 1 : 0) + nSpec;
+    const includeSpec = mode === "both" || mode === "spectrogram";
+    const nSpec = (includeSpec && res) ? res.specCanvases.length : 0;
+    const panelSpecs = [];
+    if (includeOrig) panelSpecs.push({ kind: "image" });
+    if (includeSpec && res) {
+      for (let c = 0; c < nSpec; c++) panelSpecs.push({ kind: "spec", ch: c });
+    }
+    const nPanels = panelSpecs.length;
 
-    const basePanelH = nPanels <= 1 ? 300 : (nPanels === 2 ? 235 : (nPanels === 3 ? 195 : 170));
+    const basePanelH = (forceWidth && overrideCursorTime != null && nPanels === 1)
+      ? 560
+      : (nPanels <= 1 ? 300 : (nPanels === 2 ? 235 : (nPanels === 3 ? 195 : 170)));
     const panelH = Math.max(68, Math.round(basePanelH * zoomY));
     const rawCssH = nPanels === 0 ? 360 : (10 + nPanels * (headerH + panelH) + (nPanels - 1) * gap + bottomAxis);
     const cssH = rawCssH + (rawCssH & 1);
@@ -1604,6 +1613,7 @@
     let curY = 8;
 
     for (let idx = 0; idx < nPanels; idx++) {
+      const spec = panelSpecs[idx];
       const py = curY + headerH;
       const pRect = { x: plotX, y: py, w: plotW, h: panelH };
       panels.push(pRect);
@@ -1613,11 +1623,12 @@
       ctx.textAlign = "left";
       ctx.textBaseline = "alphabetic";
       const titleX = plotX + Math.max(0, scrollX - 10);
-      if (idx === 0) {
+      if (spec.kind === "image") {
         const modeTag = state.draw.tool === "scrub" ? "Scrub" : `Draw: ${state.draw.tool}`;
+        const suffix = overrideCursorTime != null ? "" : `   [${modeTag}]`;
         ctx.fillStyle = "#dce3f0";
         ctx.fillText(
-          `Canvas (${state.sourceLabel})  —  ${scale}: ${fminHz.toFixed(1)}–${fmaxHz.toFixed(1)} Hz   [${modeTag}]`,
+          `Canvas (${state.sourceLabel})  —  ${scale}: ${fminHz.toFixed(1)}–${fmaxHz.toFixed(1)} Hz${suffix}`,
           titleX, py - 6
         );
         drawCheckerboard(ctx, plotX, py, plotW, panelH);
@@ -1626,7 +1637,7 @@
           drawNonDestructiveGuideGrid(ctx, pRect, ticks, duration);
         }
       } else {
-        const c = idx - 1;
+        const c = spec.ch;
         const lbl = res.labels[c];
         ctx.fillStyle = badgeColorCss(lbl);
         const fftTag = res.nFft ? `  [N=${res.nFft}, Δf=${(res.sr / res.nFft).toFixed(2)} Hz]` : "";
@@ -1635,8 +1646,9 @@
       }
 
       // Panel border
-      ctx.strokeStyle = idx === 0 && state.draw.tool !== "scrub" ? "#0098c8" : "#3f4759";
-      ctx.lineWidth = idx === 0 && state.draw.tool !== "scrub" ? 1.5 : 1;
+      const isActiveDrawPanel = !forceWidth && spec.kind === "image" && state.draw.tool !== "scrub";
+      ctx.strokeStyle = isActiveDrawPanel ? "#0098c8" : "#3f4759";
+      ctx.lineWidth = isActiveDrawPanel ? 1.5 : 1;
       ctx.strokeRect(plotX + 0.5, py + 0.5, plotW - 1, panelH - 1);
 
       // Draggable bottom border visual indicator (subtle grip pill, glows cyan on hover/drag!)
@@ -1661,7 +1673,9 @@
 
     if (!forceWidth) {
       state.layout = { plotX, plotW, basePanelH, panels, scale, duration, fminHz, fmaxHz };
-      drawLivePreviewOverlay(ctx, panels[0]);
+      if (panels.length > 0 && panelSpecs[0].kind === "image") {
+        drawLivePreviewOverlay(ctx, panels[0]);
+      }
     }
 
     // Shared bottom time axis (adaptive density for horizontal zoom!)
@@ -2530,7 +2544,7 @@
     }
 
     // Tier 1: Fast offline MP4 export via WebCodecs + pure-JS BelugaMP4Muxer (zero external deps!)
-    async function tryExportMp4WebCodecs(res, cancelToken) {
+    async function tryExportMp4WebCodecs(res, cancelToken, plotMode = "both") {
       if (
         typeof VideoEncoder === "undefined" ||
         typeof AudioEncoder === "undefined" ||
@@ -2543,7 +2557,7 @@
 
       const fps = 30;
       const expCanvas = document.createElement("canvas");
-      renderStackCanvas(expCanvas, 1280, 0);
+      renderStackCanvas(expCanvas, 1280, 0, plotMode);
       const W = expCanvas.width;
       const H = expCanvas.height;
 
@@ -2647,7 +2661,7 @@
         if (cancelToken.cancelled || encError) break;
         const tVid = f / fps;
         const scoreT = Math.min(res.duration, tVid * recRate);
-        renderStackCanvas(expCanvas, 1280, scoreT);
+        renderStackCanvas(expCanvas, 1280, scoreT, plotMode);
         const vf = new VideoFrame(expCanvas, {
           timestamp: Math.round(tVid * 1e6),
           duration: frameDurUs,
@@ -2698,17 +2712,20 @@
 
       stopPlayback();
       const res = state.synthResult;
+      const plotMode = $("videoPlots") ? $("videoPlots").value : "both";
       const cancelToken = { cancelled: false };
       activeVideoRec = { cancel: () => { cancelToken.cancelled = true; } };
       $("btnExportVideo").textContent = "Cancel Export";
       $("btnSynthesize").disabled = true;
+      if ($("videoPlots")) $("videoPlots").disabled = true;
 
       try {
-        const handled = await tryExportMp4WebCodecs(res, cancelToken);
+        const handled = await tryExportMp4WebCodecs(res, cancelToken, plotMode);
         if (handled) {
           activeVideoRec = null;
           $("btnExportVideo").textContent = "Export MP4";
           $("btnSynthesize").disabled = false;
+          if ($("videoPlots")) $("videoPlots").disabled = false;
           return;
         }
       } catch (err) {
@@ -2720,6 +2737,7 @@
         activeVideoRec = null;
         $("btnExportVideo").textContent = "Export MP4";
         $("btnSynthesize").disabled = false;
+        if ($("videoPlots")) $("videoPlots").disabled = false;
         setStatus("Video export requires WebCodecs or MediaRecorder (try Chrome/Firefox/Edge or beluga.py --video).");
         return;
       }
@@ -2729,7 +2747,7 @@
       const anySolo = activeIndices.some((idx) => state.mixer[idx].solo);
 
       const expCanvas = document.createElement("canvas");
-      renderStackCanvas(expCanvas, 1280, 0);
+      renderStackCanvas(expCanvas, 1280, 0, plotMode);
 
       const mimeCandidates = [
         "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
@@ -2809,6 +2827,7 @@
         activeVideoRec = null;
         $("btnExportVideo").textContent = "Export MP4";
         $("btnSynthesize").disabled = false;
+        if ($("videoPlots")) $("videoPlots").disabled = false;
       };
 
       recorder.ondataavailable = (ev) => {
@@ -2841,7 +2860,7 @@
         if (cancelled) return;
         const wallElapsed = Math.max(0, state.audioCtx.currentTime - t0);
         const scoreT = Math.min(duration, wallElapsed * recRate);
-        renderStackCanvas(expCanvas, 1280, scoreT);
+        renderStackCanvas(expCanvas, 1280, scoreT, plotMode);
         state.cursorTime = scoreT;
         updateTimecode(scoreT, duration);
         renderStackCanvas();
