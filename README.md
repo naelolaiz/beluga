@@ -51,7 +51,7 @@ Rather than giving his bulky, heavy, cable-tangled laboratory contraption a gran
 - **Audio & Score Transformations:**
   - Non-destructive (or undoably **Bake to Canvas**) **Time Scale** (`0.25×–4.0×` without changing pitch), **Pitch/Interval Scale** (`0.25×–3.0×` around center or bottom anchor), **Linear Hz Shift** (Bode-style), **Retrograde** (`Flip X`), **Pitch Inversion** (`Flip Y`), **Circular Time Shift**, **2D Shear**, **Timbre** (`pure`, `warm`, `bright`, `hollow`, `noise`), **Spectral Tilt**, and real-time **Tape Speed** (`0.25×–2.0×`).
 - **Synchronized Stacked Player & Export:**
-  - Vertically stacked, pixel-aligned view of the original/drawn canvas and all per-channel synthesized spectrograms with a 60 FPS cyan playhead cursor, click/drag scrubbing on any lower spectrogram, and export to **multi-channel WAV**, **Spectrogram PNG**, and **Drawing PNG**.
+  - Vertically stacked, pixel-aligned view of the original/drawn canvas and all per-channel synthesized spectrograms with a 60 FPS cyan playhead cursor, click/drag scrubbing on any lower spectrogram, and export to **multi-channel WAV**, **Spectrogram PNG**, **Drawing PNG**, and **Synchronized Video (`.mp4` / `.webm`)** with moving playhead cursor (via `ffmpeg` in Python CLI & Qt, and browser-native `MediaRecorder` in the Web App).
 
 ---
 
@@ -84,9 +84,10 @@ python3 beluga.py score.svg -o quad.wav \
   --scale log --fmin 150 --fmax 3000 --duration 12 \
   --channels blue,yellow,red,alpha --pitch-scale 0.75 --timbre warm --split-channels
 
-# Phase-coherent First-Order Ambisonics B-Format (FuMa: W=Alpha, X=R, Y=G, Z=B):
+# Phase-coherent First-Order Ambisonics B-Format (FuMa: W=Alpha, X=R, Y=G, Z=B) + MP4 video:
 python3 beluga.py examples/ambisonics_bformat_orbit.svg -o orbit_bformat.wav \
-  --color-mode ambisonics --scale notes --fmin C3 --fmax C6 --duration 8
+  --color-mode ambisonics --scale notes --fmin C3 --fmax C6 --duration 8 \
+  --video orbit_bformat.mp4 --video-fps 30
 
 # See all CLI flags:
 python3 beluga.py --help

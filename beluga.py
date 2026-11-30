@@ -59,7 +59,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from scipy.io import wavfile
 from scipy.ndimage import gaussian_filter, map_coordinates
 from scipy.signal import istft, stft
@@ -67,6 +67,7 @@ from scipy.signal import istft, stft
 # Use non-interactive matplotlib backend so CLI works headlessly
 import matplotlib
 matplotlib.use("Agg")
+from matplotlib import colormaps
 import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
 
@@ -1090,6 +1091,447 @@ def plot_audio_spectrogram(
 
 
 # ---------------------------------------------------------------------------
+# Synchronized Video Export via FFmpeg (Score + Stacked Spectrograms + Cursor)
+# ---------------------------------------------------------------------------
+
+BFORMAT_STEREO_MATRIX = (
+    (0.7071,  0.7071),  # W (Omni)
+    (0.25,    0.25),    # X (Front/Back cardioid bias)
+    (0.65,   -0.65),    # Y (Left + / Right -)
+    (0.12,    0.12),    # Z (subtle elevation cue on stereo monitor)
+)
+
+
+def _load_ttf_font(size: int, mono: bool = False):
+    candidates = (
+        [
+            "/usr/share/fonts/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/liberation-fonts/LiberationMono-Regular.ttf",
+            "/System/Library/Fonts/Menlo.ttc",
+        ]
+        if mono
+        else [
+            "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/liberation-fonts/LiberationSans-Bold.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
+    )
+    for fp in candidates:
+        if os.path.exists(fp):
+            try:
+                return ImageFont.truetype(fp, size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
+
+
+def _label_rgb_tuple(label: str) -> Tuple[int, int, int]:
+    l = label.lower()
+    if l.startswith("w ("):
+        return (230, 235, 245)
+    if l.startswith("x ("):
+        return (255, 112, 112)
+    if l.startswith("y ("):
+        return (107, 224, 136)
+    if l.startswith("z ("):
+        return (107, 168, 255)
+    if l in NAMED_COLORS:
+        r, g, b = NAMED_COLORS[l]
+        return (int(min(1.0, 0.35 + 0.65 * r) * 255),
+                int(min(1.0, 0.35 + 0.65 * g) * 255),
+                int(min(1.0, 0.35 + 0.65 * b) * 255))
+    parsed = parse_hex_color(l)
+    if parsed:
+        r, g, b = parsed
+        return (int(min(1.0, 0.3 + 0.7 * r) * 255),
+                int(min(1.0, 0.3 + 0.7 * g) * 255),
+                int(min(1.0, 0.3 + 0.7 * b) * 255))
+    return (212, 220, 235)
+
+
+def _compute_freq_ticks_video(scale: str, fmin_hz: float, fmax_hz: float, panel_h: int) -> List[Tuple[float, str]]:
+    f_lo = max(1.0 if scale != "linear" else 0.0, fmin_hz)
+    f_hi = max(f_lo + 1.0, fmax_hz)
+    ticks: List[Tuple[float, str]] = []
+
+    def freq_to_yfrac(f: float) -> float:
+        if scale in ("log", "notes"):
+            u = (math.log(max(f, 1e-6)) - math.log(f_lo)) / (math.log(f_hi) - math.log(f_lo))
+        else:
+            u = (f - f_lo) / (f_hi - f_lo)
+        return 1.0 - u
+
+    if scale == "notes":
+        m_lo = int(math.ceil(freq_to_midi(f_lo)))
+        m_hi = int(math.floor(freq_to_midi(f_hi)))
+        span = max(1, m_hi - m_lo)
+        px_per_semi = panel_h / float(span)
+        for m in range(m_lo, m_hi + 1):
+            pc = m % 12
+            show = (
+                True if px_per_semi >= 13.5 else
+                (pc in (0, 2, 4, 5, 7, 9, 11) if px_per_semi >= 6.5 else
+                 (pc in (0, 5, 7) if px_per_semi >= 4.0 else pc in (0, 7)))
+            )
+            if show:
+                f = 440.0 * (2.0 ** ((m - 69.0) / 12.0))
+                ticks.append((freq_to_yfrac(f), midi_to_note_name(m)))
+    elif scale == "log":
+        cands = [20, 30, 40, 50, 60, 75, 100, 125, 150, 200, 250, 300, 400, 500, 600, 750,
+                 1000, 1250, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000, 16000, 20000]
+        last_y = -999.0
+        for f in cands:
+            if f_lo <= f <= f_hi:
+                yf = freq_to_yfrac(f)
+                py = yf * panel_h
+                if abs(py - last_y) < 18.0:
+                    continue
+                last_y = py
+                lbl = f"{f / 1000:.1f}k" if f >= 1000 and f % 1000 != 0 else (f"{f // 1000}k" if f >= 1000 else str(f))
+                ticks.append((yf, lbl))
+    else:
+        n_t = max(5, min(14, panel_h // 28))
+        for f in np.linspace(f_lo, f_hi, n_t + 1):
+            lbl = f"{f / 1000:.1f}k" if f >= 1000 else f"{int(round(f))}"
+            ticks.append((freq_to_yfrac(float(f)), lbl))
+    return ticks
+
+
+def _render_magma_spec_rgb(
+    sig: np.ndarray,
+    sr: int,
+    n_fft: int,
+    hop: int,
+    scale: str,
+    fmin_hz: float,
+    fmax_hz: float,
+    out_h: int = 512,
+    dyn_range_db: float = 60.0,
+) -> Tuple[np.ndarray, float]:
+    rms = float(np.sqrt(np.mean(sig ** 2))) if len(sig) else 0.0
+    rms_db = 20.0 * math.log10(max(rms, 1e-12))
+    disp_hop = min(hop, max(256, len(sig) // 240)) if len(sig) > 0 else hop
+    freqs, _, Zxx = stft(sig, fs=sr, window="hann", nperseg=n_fft, noverlap=n_fft - disp_hop, nfft=n_fft)
+    mag_db = 20.0 * np.log10(np.abs(Zxx) + 1e-10)
+    vmax = float(np.max(mag_db)) if rms > 1e-10 else 0.0
+    vmin = vmax - dyn_range_db
+
+    f_lo = max(1.0 if scale != "linear" else 0.0, fmin_hz)
+    f_hi = min(sr / 2.0, fmax_hz)
+    df = freqs[1] - freqs[0]
+    n_bins = len(freqs)
+    n_frames = mag_db.shape[1]
+
+    y_idx = np.arange(out_h, dtype=np.float64)
+    u_top = 1.0 - np.clip(y_idx - 0.5, 0.0, max(out_h - 1, 1)) / max(out_h - 1, 1)
+    u_bot = 1.0 - np.clip(y_idx + 0.5, 0.0, max(out_h - 1, 1)) / max(out_h - 1, 1)
+    if scale in ("log", "notes"):
+        log_lo = math.log(max(f_lo, 1e-6))
+        log_hi = math.log(max(f_hi, 1e-6))
+        f_top = np.exp(log_lo + u_top * (log_hi - log_lo))
+        f_bot = np.exp(log_lo + u_bot * (log_hi - log_lo))
+    else:
+        f_top = f_lo + u_top * (f_hi - f_lo)
+        f_bot = f_lo + u_bot * (f_hi - f_lo)
+
+    b_lo = np.clip(f_bot / df, 0.0, n_bins - 1.0001)
+    b_hi = np.clip(f_top / df, b_lo, n_bins - 1.0001)
+
+    grid_db = np.empty((out_h, n_frames), dtype=np.float64)
+    for y in range(out_h):
+        lo_y = float(b_lo[y])
+        hi_y = float(b_hi[y])
+        if hi_y - lo_y <= 1.0:
+            bf = 0.5 * (lo_y + hi_y)
+            k0 = int(math.floor(bf))
+            k1 = min(k0 + 1, n_bins - 1)
+            fr = bf - k0
+            grid_db[y] = (1.0 - fr) * mag_db[k0] + fr * mag_db[k1]
+        else:
+            k0 = max(0, int(math.floor(lo_y)))
+            k1 = min(n_bins - 1, int(math.ceil(hi_y)))
+            grid_db[y] = np.max(mag_db[k0 : k1 + 1], axis=0)
+
+    lut = (colormaps["magma"](np.linspace(0.0, 1.0, 256))[:, :3] * 255.0).astype(np.uint8)
+    norm = np.clip((grid_db - vmin) / max(vmax - vmin, 1e-6), 0.0, 1.0)
+    return np.ascontiguousarray(lut[(norm * 255.0).astype(np.uint8)]), rms_db
+
+
+def mix_audio_to_stereo(audio: np.ndarray, is_ambisonics: bool = False) -> np.ndarray:
+    """Mix 1..N channel audio cleanly to stereo for universal video playback."""
+    if audio.ndim == 1:
+        audio = audio[:, None]
+    n_samples, n_ch = audio.shape
+    out = np.zeros((n_samples, 2), dtype=np.float64)
+    if is_ambisonics and n_ch == 4:
+        for c, (ml, mr) in enumerate(BFORMAT_STEREO_MATRIX):
+            out[:, 0] += audio[:, c] * ml
+            out[:, 1] += audio[:, c] * mr
+    elif n_ch == 1:
+        out[:, 0] = audio[:, 0]
+        out[:, 1] = audio[:, 0]
+    elif n_ch == 2:
+        out[:, 0] = audio[:, 0]
+        out[:, 1] = audio[:, 1]
+    else:
+        pans = np.linspace(-0.65, 0.65, n_ch)
+        for c in range(n_ch):
+            ang = (pans[c] + 1.0) * (math.pi / 4.0)
+            out[:, 0] += audio[:, c] * math.cos(ang)
+            out[:, 1] += audio[:, c] * math.sin(ang)
+    pk = float(np.max(np.abs(out)))
+    target = 10.0 ** (-1.0 / 20.0)
+    if pk > target:
+        out *= target / pk
+    return out
+
+
+def export_video_ffmpeg(
+    rgba: np.ndarray,
+    audio: np.ndarray,
+    sr: int,
+    labels: List[str],
+    out_video: Path,
+    scale: str = "notes",
+    fmin_hz: float = 130.81,
+    fmax_hz: float = 1567.98,
+    n_fft: int = 4096,
+    hop: int = 512,
+    title: str = "Beluga",
+    is_ambisonics: bool = False,
+    stereo_audio: Optional[np.ndarray] = None,
+    spec_rgbs: Optional[List[np.ndarray]] = None,
+    rms_dbs: Optional[List[float]] = None,
+    fps: int = 30,
+    width: int = 1280,
+    progress_cb=None,
+) -> None:
+    """
+    Export a synchronized video (.mp4 / .webm / .mkv) showing the original/drawn score
+    stacked above per-channel spectrograms with a smooth glowing cyan playhead sweeping
+    in exact sync with the synthesized audio, encoded via ffmpeg.
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        raise RuntimeError("ffmpeg was not found in PATH. Please install ffmpeg to export video.")
+
+    if audio.ndim == 1:
+        audio = audio[:, None]
+    n_samples, n_ch = audio.shape
+    st_audio = stereo_audio if stereo_audio is not None else mix_audio_to_stereo(audio, is_ambisonics=is_ambisonics)
+    duration = len(st_audio) / float(sr)
+    fps = max(10, min(60, int(fps)))
+    # Ensure even width (required by yuv420p / H.264)
+    W = max(640, int(width) & ~1)
+
+    # Compute per-channel spectrograms if not pre-supplied
+    if spec_rgbs is None or rms_dbs is None or len(spec_rgbs) != n_ch:
+        spec_rgbs = []
+        rms_dbs = []
+        for c in range(n_ch):
+            rgb, rms_db = _render_magma_spec_rgb(
+                audio[:, c], sr=sr, n_fft=n_fft, hop=hop,
+                scale=scale, fmin_hz=fmin_hz, fmax_hz=fmax_hz, out_h=512,
+            )
+            spec_rgbs.append(rgb)
+            rms_dbs.append(rms_db)
+
+    # Compute layout geometry (always even total height for yuv420p!)
+    top_bar = 38
+    left_m = 70
+    right_m = 22
+    header_h = 22
+    gap = 12
+    bottom_axis = 30
+    plot_x = left_m
+    plot_w = W - left_m - right_m
+    n_panels = 1 + n_ch
+
+    # Target crisp 16:9-friendly panel heights based on channel count
+    panel_h = 260 if n_ch == 1 else (195 if n_ch == 2 else (155 if n_ch == 3 else 132))
+    H_raw = top_bar + n_panels * (header_h + panel_h) + (n_panels - 1) * gap + bottom_axis + 8
+    H = H_raw + (H_raw % 2)  # exact even height
+
+    # Build static backdrop once with PIL
+    bg = Image.new("RGB", (W, H), (22, 24, 29))
+    draw = ImageDraw.Draw(bg)
+    font_title = _load_ttf_font(15, mono=False)
+    font_hdr = _load_ttf_font(12, mono=False)
+    font_tick = _load_ttf_font(11, mono=True)
+    font_tc = _load_ttf_font(14, mono=True)
+
+    # Top title bar
+    draw.rectangle([0, 0, W, top_bar - 2], fill=(28, 32, 40))
+    draw.line([(0, top_bar - 2), (W, top_bar - 2)], fill=(48, 55, 70), width=1)
+    mode_str = "Ambisonics B-Format (FuMa)" if is_ambisonics else f"{n_ch} ch"
+    draw.text((16, 10), f"Beluga  —  {title}   ({scale}: {fmin_hz:.1f}–{fmax_hz:.1f} Hz | {mode_str})",
+              fill=(228, 234, 244), font=font_title)
+
+    ticks = _compute_freq_ticks_video(scale, fmin_hz, fmax_hz, panel_h)
+    df_hz = sr / float(max(1, n_fft))
+
+    panel_ys: List[int] = []
+    cur_y = top_bar + 6
+    for idx in range(n_panels):
+        py = cur_y + header_h
+        panel_ys.append(py)
+        if idx == 0:
+            draw.text((plot_x, py - 17), f"Score / Canvas ({title})", fill=(220, 226, 238), font=font_hdr)
+            # Composite RGBA over checkerboard (visible when transparent)
+            rgba_u8 = np.clip(np.round(rgba * 255.0), 0, 255).astype(np.uint8)
+            src_im = Image.fromarray(rgba_u8, mode="RGBA").resize((plot_w, panel_h), Image.Resampling.LANCZOS)
+            # Build fast checkerboard tile
+            yy = (np.arange(panel_h) // 10)[:, None]
+            xx = (np.arange(plot_w) // 10)[None, :]
+            chk = np.where(((xx + yy) & 1) == 1, 196, 216).astype(np.uint8)
+            chk_im = Image.fromarray(np.repeat(chk[:, :, None], 3, axis=2), mode="RGB").convert("RGBA")
+            comp = Image.alpha_composite(chk_im, src_im).convert("RGB")
+            bg.paste(comp, (plot_x, py))
+        else:
+            c = idx - 1
+            hdr_col = _label_rgb_tuple(labels[c])
+            hdr_txt = f"Channel {c + 1} [{labels[c]}]  —  Spectrogram (RMS {rms_dbs[c]:.1f} dBFS)  [N={n_fft}, Δf={df_hz:.2f} Hz]"
+            draw.text((plot_x, py - 17), hdr_txt, fill=hdr_col, font=font_hdr)
+            sp_im = Image.fromarray(spec_rgbs[c], mode="RGB").resize((plot_w, panel_h), Image.Resampling.BILINEAR)
+            bg.paste(sp_im, (plot_x, py))
+
+        # Border + left pitch/frequency ticks
+        draw.rectangle([plot_x, py, plot_x + plot_w - 1, py + panel_h - 1], outline=(68, 76, 92), width=1)
+        for yf, tlbl in ticks:
+            if -0.02 <= yf <= 1.02:
+                ty = int(round(py + yf * (panel_h - 1)))
+                draw.line([(plot_x - 5, ty), (plot_x, ty)], fill=(120, 130, 150), width=1)
+                bbox = draw.textbbox((0, 0), tlbl, font=font_tick)
+                tw = bbox[2] - bbox[0]
+                th = bbox[3] - bbox[1]
+                draw.text((plot_x - 8 - tw, ty - th // 2 - 1), tlbl, fill=(176, 184, 198), font=font_tick)
+
+        cur_y = py + panel_h + gap
+
+    top_cursor_y = panel_ys[0]
+    bot_cursor_y = panel_ys[-1] + panel_h - 1
+
+    # Shared bottom time axis
+    axis_y = bot_cursor_y + 2
+    target_ticks = max(5, min(16, plot_w // 95))
+    raw_step = duration / float(target_ticks)
+    nice_steps = [0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0]
+    t_step = nice_steps[-1]
+    for s in nice_steps:
+        if s >= raw_step:
+            t_step = s
+            break
+    t_val = 0.0
+    while t_val <= duration + 1e-6:
+        frac = min(1.0, t_val / max(duration, 1e-6))
+        tx = int(round(plot_x + frac * (plot_w - 1)))
+        draw.line([(tx, bot_cursor_y), (tx, axis_y + 4)], fill=(120, 130, 150), width=1)
+        tlbl = f"{t_val:.1f}s"
+        bbox = draw.textbbox((0, 0), tlbl, font=font_tick)
+        tw = bbox[2] - bbox[0]
+        draw.text((tx - tw // 2, axis_y + 6), tlbl, fill=(176, 184, 198), font=font_tick)
+        t_val += t_step
+
+    base_arr = np.asarray(bg, dtype=np.uint8)
+    tc_box = (W - 210, 5, W - 12, top_bar - 7)
+    tc_w = tc_box[2] - tc_box[0]
+    tc_h = tc_box[3] - tc_box[1]
+
+    def fmt_tc(sec: float) -> str:
+        m = int(sec // 60)
+        s = sec % 60.0
+        return f"{m:02d}:{s:05.2f}"
+
+    dur_str = fmt_tc(duration)
+    out_video = Path(out_video)
+    out_video.parent.mkdir(parents=True, exist_ok=True)
+    ext = out_video.suffix.lower()
+
+    with tempfile.TemporaryDirectory() as td:
+        tmp_wav = Path(td) / "mux_audio.wav"
+        _write_wav(tmp_wav, sr, st_audio, bit_depth=16)
+
+        cmd = [
+            ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", f"{W}x{H}", "-r", str(fps), "-i", "pipe:0",
+            "-i", str(tmp_wav),
+        ]
+        if ext == ".webm":
+            cmd += ["-c:v", "libvpx-vp9", "-crf", "24", "-b:v", "0", "-pix_fmt", "yuv420p",
+                    "-c:a", "libopus", "-b:a", "160k", "-shortest", str(out_video)]
+        else:
+            cmd += ["-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest", str(out_video)]
+
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        n_frames = max(1, int(math.ceil(duration * fps)))
+        halo_color = np.array([0.0, 230.0, 255.0], dtype=np.float32)
+
+        try:
+            assert proc.stdin is not None
+            for f_idx in range(n_frames):
+                t_sec = min(duration, f_idx / float(fps))
+                frac = t_sec / max(duration, 1e-6)
+                cx = int(round(plot_x + frac * (plot_w - 1)))
+
+                frame = base_arr.copy()
+
+                # Soft 5px cyan glow halo across all stacked panels
+                x0 = max(plot_x, cx - 2)
+                x1 = min(plot_x + plot_w, cx + 3)
+                region = frame[top_cursor_y : bot_cursor_y + 1, x0:x1].astype(np.float32)
+                frame[top_cursor_y : bot_cursor_y + 1, x0:x1] = np.clip(
+                    0.72 * region + 0.28 * halo_color, 0, 255
+                ).astype(np.uint8)
+
+                # Crisp 2px bright cyan center cursor line
+                cx0 = max(plot_x, cx)
+                cx1 = min(plot_x + plot_w, cx + 2)
+                frame[top_cursor_y : bot_cursor_y + 1, cx0:cx1] = (80, 245, 255)
+
+                # Top playhead marker triangle above Panel 0
+                for dy in range(7):
+                    half_w = 6 - dy
+                    ty = top_cursor_y - 7 + dy
+                    if 0 <= ty < H:
+                        tx0 = max(0, cx - half_w)
+                        tx1 = min(W, cx + half_w + 1)
+                        frame[ty, tx0:tx1] = (80, 245, 255)
+
+                # Live updating timecode badge in top-right corner
+                tc_im = Image.new("RGB", (tc_w, tc_h), (18, 21, 28))
+                tc_draw = ImageDraw.Draw(tc_im)
+                tc_draw.rectangle([0, 0, tc_w - 1, tc_h - 1], outline=(52, 62, 78), width=1)
+                tc_txt = f"{fmt_tc(t_sec)} / {dur_str}"
+                bbox = tc_draw.textbbox((0, 0), tc_txt, font=font_tc)
+                tw = bbox[2] - bbox[0]
+                th = bbox[3] - bbox[1]
+                tc_draw.text(((tc_w - tw) // 2, (tc_h - th) // 2 - 1), tc_txt, fill=(80, 245, 255), font=font_tc)
+                frame[tc_box[1] : tc_box[3], tc_box[0] : tc_box[2]] = np.asarray(tc_im, dtype=np.uint8)
+
+                proc.stdin.write(frame.tobytes())
+                if progress_cb is not None and (f_idx % max(1, fps // 3) == 0 or f_idx == n_frames - 1):
+                    progress_cb(f_idx + 1, n_frames)
+
+            proc.stdin.close()
+            stderr_bytes = proc.stderr.read() if proc.stderr else b""
+            ret = proc.wait()
+            if ret != 0:
+                raise RuntimeError(f"ffmpeg exited with code {ret}: {stderr_bytes.decode('utf-8', errors='replace')}")
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise
+
+
+# ---------------------------------------------------------------------------
 # High-level Python API & CLI
 # ---------------------------------------------------------------------------
 
@@ -1135,6 +1577,9 @@ def synthesize_image_to_audio(
     spectrogram_path: Optional[str] = None,
     show_input_in_plot: bool = False,
     split_channels: bool = False,
+    video_path: Optional[str] = None,
+    video_fps: int = 30,
+    video_width: int = 1280,
 ) -> Tuple[np.ndarray, int, List[str]]:
     """
     Full pipeline: load image/SVG/PDF -> extract color/alpha channels -> map to STFT ->
@@ -1245,6 +1690,17 @@ def synthesize_image_to_audio(
             input_maps=maps if show_input_in_plot else None,
         )
         print(f"      Wrote verification spectrogram: {spec_out}")
+
+    if video_path is not None:
+        vid_out = Path(video_path)
+        print(f"      Rendering synchronized video via ffmpeg ({video_fps} fps, {video_width}px): {vid_out} ...")
+        export_video_ffmpeg(
+            rgba=rgba, audio=audio, sr=sr, labels=labels, out_video=vid_out,
+            scale=scale, fmin_hz=fmin_hz, fmax_hz=fmax_hz, n_fft=n_fft, hop=hop,
+            title=in_path.name, is_ambisonics=(color_mode == "ambisonics"),
+            fps=video_fps, width=video_width,
+        )
+        print(f"      Wrote synchronized video: {vid_out}")
 
     return audio, sr, labels
 
@@ -1357,13 +1813,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--bit-depth", type=int, choices=[16, 32], default=16,
                    help="WAV output bit depth: 16 (PCM) or 32 (IEEE float). Default: 16")
 
-    # Spectrogram output
+    # Spectrogram & Video output
     p.add_argument("--spectrogram", default=None,
                    help="Output PNG path for generated audio spectrogram (default: <output>_spectrogram.png)")
     p.add_argument("--no-spectrogram", action="store_true",
                    help="Skip generating the verification spectrogram PNG")
     p.add_argument("--show-input", action="store_true",
                    help="Include the extracted input image channel maps next to the audio spectrograms")
+    p.add_argument("--video", default=None,
+                   help="Optional synchronized video export path (.mp4 or .webm) rendered via ffmpeg with moving playhead cursor")
+    p.add_argument("--video-fps", type=int, default=30, help="Frame rate for --video export (default: 30)")
+    p.add_argument("--video-width", type=int, default=1280, help="Pixel width for --video export (default: 1280)")
     return p
 
 
@@ -1422,6 +1882,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         spectrogram_path=spec_path,
         show_input_in_plot=args.show_input,
         split_channels=args.split_channels,
+        video_path=args.video,
+        video_fps=args.video_fps,
+        video_width=args.video_width,
     )
     return 0
 

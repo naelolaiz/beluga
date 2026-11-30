@@ -661,6 +661,27 @@ class SynthWorker(QtCore.QThread):
             self.failed.emit(str(exc))
 
 
+class VideoExportWorker(QtCore.QThread):
+    progress = Signal(str)
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, kwargs: dict):
+        super().__init__()
+        self.kwargs = kwargs
+
+    def run(self):
+        try:
+            out_path = Path(self.kwargs["out_video"])
+            def _cb(done: int, total: int):
+                pct = int(round(100.0 * done / max(1, total)))
+                self.progress.emit(f"Exporting video via ffmpeg… {pct}% ({done}/{total} frames)")
+            core.export_video_ffmpeg(**self.kwargs, progress_cb=_cb)
+            self.finished_ok.emit(str(out_path))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
 # ---------------------------------------------------------------------------
 # Ambisonics 3D Spatial Brush Helper & Interactive Radar Pad Widget
 # ---------------------------------------------------------------------------
@@ -1652,6 +1673,7 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         self.input_path: Optional[str] = None
         self.last_result: Optional[dict] = None
         self.worker: Optional[SynthWorker] = None
+        self.video_worker: Optional[VideoExportWorker] = None
         self.player = StreamingAudioPlayer()
         self.active_swatch: int = 0
 
@@ -1975,9 +1997,16 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         row_exp.addWidget(self.btn_exp_png)
         sb.addLayout(row_exp)
 
+        row_exp2 = QtWidgets.QHBoxLayout()
         self.btn_exp_draw = QtWidgets.QPushButton("Export Drawing PNG…")
         self.btn_exp_draw.clicked.connect(self._export_drawing_png)
-        sb.addWidget(self.btn_exp_draw)
+        self.btn_exp_vid = QtWidgets.QPushButton("Export Video…")
+        self.btn_exp_vid.setToolTip("Export synchronized MP4 / WebM video with moving playback cursor via ffmpeg")
+        self.btn_exp_vid.setEnabled(False)
+        self.btn_exp_vid.clicked.connect(self._export_video)
+        row_exp2.addWidget(self.btn_exp_draw)
+        row_exp2.addWidget(self.btn_exp_vid)
+        sb.addLayout(row_exp2)
         sb.addStretch(1)
 
         # ---- RIGHT AREA (Transport + Drawing Toolbar + Vertically Stacked Viewer) ----
@@ -2618,6 +2647,7 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         self.btn_stop.setEnabled(True)
         self.btn_exp_wav.setEnabled(True)
         self.btn_exp_png.setEnabled(True)
+        self.btn_exp_vid.setEnabled(True)
         self.btn_play.setText("▶ Play")
         extra = (
             " [B-Format decoded to stereo headphones; Export WAV saves raw FuMa W,X,Y,Z]"
@@ -2837,6 +2867,96 @@ class Img2AudioWindow(QtWidgets.QMainWindow):
         if path:
             self.viewer.work_qimg.save(path, "PNG")
             self.status_lbl.setText(f"Exported drawing PNG: {path}")
+
+    def _export_video(self):
+        if self.last_result is None:
+            return
+        if self.video_worker is not None and self.video_worker.isRunning():
+            return
+        if not shutil.which("ffmpeg"):
+            QtWidgets.QMessageBox.warning(
+                self, "FFmpeg Not Found",
+                "Export Video requires 'ffmpeg' installed in your PATH.",
+            )
+            return
+        base = Path(self.input_path).stem if self.input_path else "beluga_drawing"
+        default_name = str(SCRIPT_DIR / f"{base}_beluga.mp4")
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export Synchronized Video (FFmpeg)", default_name,
+            "MP4 Video (*.mp4);;WebM Video (*.webm);;All Files (*)",
+        )
+        if not path:
+            return
+        r = self.last_result
+        # Mix rendered audio using exact live mixer settings (Mute/Solo/Gain/Pan/Ambisonics/Tape Speed)
+        audio = r["audio"]
+        n_samples, n_ch = audio.shape
+        rate = float(np.clip(self.player.playback_rate, 0.25, 2.0))
+        if abs(rate - 1.0) > 1e-4:
+            n_out = max(1, int(round(n_samples / rate)))
+            idx = np.clip(np.arange(n_out, dtype=np.float64) * rate, 0.0, n_samples - 1.0001)
+            i0 = np.floor(idx).astype(np.int64)
+            i1 = np.minimum(i0 + 1, n_samples - 1)
+            fr = (idx - i0)[:, None]
+            audio_mixed_src = (1.0 - fr) * audio[i0] + fr * audio[i1]
+        else:
+            audio_mixed_src = audio
+        stereo = np.zeros((len(audio_mixed_src), 2), dtype=np.float64)
+        any_solo = any(self.player.solos[:n_ch])
+        use_bformat = bool(r.get("is_ambisonics", False)) and n_ch == 4
+        for c in range(n_ch):
+            active = self.player.solos[c] if any_solo else (not self.player.mutes[c])
+            g = (self.player.gains[c] if active else 0.0) * self.player.master_gain
+            if use_bformat:
+                ml, mr = BFORMAT_STEREO_MATRIX[c]
+                stereo[:, 0] += audio_mixed_src[:, c] * (g * ml)
+                stereo[:, 1] += audio_mixed_src[:, c] * (g * mr)
+            else:
+                pan = float(np.clip(self.player.pans[c], -1.0, 1.0))
+                ang = (pan + 1.0) * (math.pi / 4.0)
+                stereo[:, 0] += audio_mixed_src[:, c] * (g * math.cos(ang))
+                stereo[:, 1] += audio_mixed_src[:, c] * (g * math.sin(ang))
+        stereo = np.tanh(stereo * 0.95) / 0.95
+
+        rgba = self.viewer.get_rgba_float()
+        if rgba is None:
+            rgba = r["rgba"]
+
+        self.btn_exp_vid.setEnabled(False)
+        self.status_lbl.setText("Starting ffmpeg video export…")
+        kwargs = {
+            "rgba": rgba,
+            "audio": audio,
+            "sr": r["sr"],
+            "labels": r["labels"],
+            "out_video": Path(path),
+            "scale": r["scale"],
+            "fmin_hz": r["fmin_hz"],
+            "fmax_hz": r["fmax_hz"],
+            "n_fft": r["n_fft"],
+            "hop": r["hop"],
+            "title": self.viewer.canvas_label or base,
+            "is_ambisonics": bool(r.get("is_ambisonics", False)),
+            "stereo_audio": stereo,
+            "spec_rgbs": r["spec_rgbs"],
+            "rms_dbs": r["rms_dbs"],
+            "fps": 30,
+            "width": 1280,
+        }
+        self.video_worker = VideoExportWorker(kwargs)
+        self.video_worker.progress.connect(self.status_lbl.setText)
+        self.video_worker.finished_ok.connect(self._on_video_export_done)
+        self.video_worker.failed.connect(self._on_video_export_error)
+        self.video_worker.start()
+
+    def _on_video_export_done(self, path: str):
+        self.btn_exp_vid.setEnabled(True)
+        self.status_lbl.setText(f"Exported synchronized video: {path}")
+
+    def _on_video_export_error(self, msg: str):
+        self.btn_exp_vid.setEnabled(True)
+        self.status_lbl.setText(f"Video export error: {msg}")
+        QtWidgets.QMessageBox.critical(self, "Video Export Error", msg)
 
     def closeEvent(self, event):
         self.player.stop()

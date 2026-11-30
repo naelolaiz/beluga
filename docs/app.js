@@ -1049,6 +1049,7 @@
       $("btnStop").disabled = false;
       $("btnExportWav").disabled = false;
       $("btnExportPng").disabled = false;
+      $("btnExportVideo").disabled = false;
       updateTimecode(0, duration);
       renderStackCanvas();
       const dfHz = (sr / nFft).toFixed(2);
@@ -1522,7 +1523,7 @@
     }
   }
 
-  function renderStackCanvas(targetCanvas = $("stackCanvas"), forceWidth = null) {
+  function renderStackCanvas(targetCanvas = $("stackCanvas"), forceWidth = null, overrideCursorTime = null) {
     const scroll = $("stackScroll");
     const viewW = Math.max(460, scroll.clientWidth - 28);
     const leftM = 62;
@@ -1535,7 +1536,7 @@
     const zoomY = forceWidth ? 1.0 : state.view.zoomY;
     const basePlotW = Math.max(40, (forceWidth || viewW) - leftM - rightM);
     const plotW = Math.round(basePlotW * zoomX);
-    const cssW = leftM + plotW + rightM;
+    const cssW = (leftM + plotW + rightM) & ~1;
     const dpr = forceWidth ? 1 : (window.devicePixelRatio || 1);
 
     const hasOrig = !!state.workCanvas;
@@ -1545,7 +1546,8 @@
 
     const basePanelH = nPanels <= 1 ? 300 : (nPanels === 2 ? 235 : (nPanels === 3 ? 195 : 170));
     const panelH = Math.max(68, Math.round(basePanelH * zoomY));
-    const cssH = nPanels === 0 ? 360 : (10 + nPanels * (headerH + panelH) + (nPanels - 1) * gap + bottomAxis);
+    const rawCssH = nPanels === 0 ? 360 : (10 + nPanels * (headerH + panelH) + (nPanels - 1) * gap + bottomAxis);
+    const cssH = rawCssH + (rawCssH & 1);
 
     targetCanvas.width = Math.round(cssW * dpr);
     targetCanvas.height = Math.round(cssH * dpr);
@@ -1608,7 +1610,7 @@
         );
         drawCheckerboard(ctx, plotX, py, plotW, panelH);
         ctx.drawImage(state.workCanvas, plotX, py, plotW, panelH);
-        if (!forceWidth) {
+        if (!forceWidth || overrideCursorTime != null) {
           drawNonDestructiveGuideGrid(ctx, pRect, ticks, duration);
         }
       } else {
@@ -1675,8 +1677,10 @@
     }
 
     // Synchronized Moving Cursor Bar across ALL stacked panels
-    if (!forceWidth && res && duration > 0) {
-      const frac = Math.max(0, Math.min(1, state.cursorTime / duration));
+    const showCursor = (!forceWidth || overrideCursorTime != null) && res && duration > 0;
+    if (showCursor) {
+      const curT = overrideCursorTime != null ? overrideCursorTime : state.cursorTime;
+      const frac = Math.max(0, Math.min(1, curT / duration));
       const cx = plotX + frac * plotW;
       const topY = panels[0].y;
       const botY = axisY;
@@ -1702,6 +1706,24 @@
       ctx.lineTo(cx, topY);
       ctx.closePath();
       ctx.fill();
+
+      // Live timecode badge in top-right when rendering video export frames
+      if (overrideCursorTime != null) {
+        const tcText = `${formatTime(curT)} / ${formatTime(duration)}`;
+        ctx.font = "bold 12px ui-monospace, Menlo, Consolas, monospace";
+        const tw = ctx.measureText(tcText).width + 16;
+        const bx = plotX + plotW - tw;
+        const by = 4;
+        ctx.fillStyle = "rgba(18, 21, 28, 0.92)";
+        ctx.strokeStyle = "#3c485e";
+        ctx.lineWidth = 1;
+        ctx.fillRect(bx, by, tw, 20);
+        ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, 19);
+        ctx.fillStyle = "#50f5ff";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(tcText, bx + tw * 0.5, by + 10);
+      }
     }
 
     // Sticky Left Frequency-Axis Gutter (stays visible when horizontally scrolled!)
@@ -2440,6 +2462,156 @@
         const base = (state.sourceLabel || "drawing").replace(/\.[^.]+$/, "");
         downloadBlob(blob, `${base}_canvas.png`);
       }, "image/png");
+    });
+
+    // Browser-native Synchronized Video Export (Canvas captureStream + Web Audio MediaRecorder)
+    let activeVideoRec = null;
+    $("btnExportVideo").addEventListener("click", () => {
+      if (activeVideoRec) {
+        activeVideoRec.cancel();
+        return;
+      }
+      if (!state.synthResult) return;
+      if (typeof MediaRecorder === "undefined" || !HTMLCanvasElement.prototype.captureStream) {
+        setStatus("Video export requires MediaRecorder + canvas.captureStream (try Chrome/Firefox/Edge or beluga.py --video).");
+        return;
+      }
+
+      stopPlayback();
+      ensureAudioContext();
+      const res = state.synthResult;
+      const { channels, sr, duration, activeIndices, isAmbisonics } = res;
+      const anySolo = activeIndices.some((idx) => state.mixer[idx].solo);
+
+      const expCanvas = document.createElement("canvas");
+      renderStackCanvas(expCanvas, 1280, 0);
+
+      const mimeCandidates = [
+        "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+        "video/mp4",
+        "video/webm;codecs=vp9,opus",
+        "video/webm;codecs=vp8,opus",
+        "video/webm",
+      ];
+      let mimeType = "";
+      for (const m of mimeCandidates) {
+        if (MediaRecorder.isTypeSupported(m)) { mimeType = m; break; }
+      }
+      const ext = mimeType.startsWith("video/mp4") ? "mp4" : "webm";
+
+      const videoStream = expCanvas.captureStream(30);
+      const audioDest = state.audioCtx.createMediaStreamDestination();
+      const recMaster = state.audioCtx.createGain();
+      recMaster.gain.value = parseFloat($("masterVol").value) / 100;
+      const recLimiter = state.audioCtx.createDynamicsCompressor();
+      recLimiter.threshold.value = -2;
+      recLimiter.knee.value = 6;
+      recLimiter.ratio.value = 12;
+      recMaster.connect(recLimiter);
+      recLimiter.connect(audioDest);
+
+      let merger = null;
+      if (isAmbisonics) {
+        merger = state.audioCtx.createChannelMerger(2);
+        merger.connect(recMaster);
+      }
+
+      const recRate = state.tapeSpeed || 1.0;
+      const recWallDur = duration / recRate;
+      const recSources = channels.map((sig, c) => {
+        const buf = state.audioCtx.createBuffer(1, sig.length, sr);
+        buf.copyToChannel(sig, 0);
+        const src = state.audioCtx.createBufferSource();
+        src.buffer = buf;
+        src.playbackRate.value = recRate;
+        const g = state.audioCtx.createGain();
+        const ch = state.mixer[activeIndices[c]];
+        const on = anySolo ? ch.solo : !ch.mute;
+        g.gain.value = on ? ch.gain : 0.0;
+        if (isAmbisonics && merger && c < 4) {
+          const [mL, mR] = BFORMAT_STEREO_MATRIX[c];
+          const gL = state.audioCtx.createGain(); gL.gain.value = mL;
+          const gR = state.audioCtx.createGain(); gR.gain.value = mR;
+          src.connect(g);
+          g.connect(gL); gL.connect(merger, 0, 0);
+          g.connect(gR); gR.connect(merger, 0, 1);
+        } else if (state.audioCtx.createStereoPanner) {
+          const panner = state.audioCtx.createStereoPanner();
+          panner.pan.value = ch.pan;
+          src.connect(g); g.connect(panner); panner.connect(recMaster);
+        } else {
+          src.connect(g); g.connect(recMaster);
+        }
+        return src;
+      });
+
+      const combined = new MediaStream([
+        ...videoStream.getVideoTracks(),
+        ...audioDest.stream.getAudioTracks(),
+      ]);
+      const recorder = mimeType
+        ? new MediaRecorder(combined, { mimeType, videoBitsPerSecond: 5_000_000 })
+        : new MediaRecorder(combined, { videoBitsPerSecond: 5_000_000 });
+      const chunks = [];
+      let cancelled = false;
+      let rafId = 0;
+
+      const cleanup = () => {
+        if (rafId) cancelAnimationFrame(rafId);
+        for (const s of recSources) { try { s.stop(); s.disconnect(); } catch (_) {} }
+        try { recMaster.disconnect(); recLimiter.disconnect(); } catch (_) {}
+        combined.getTracks().forEach((tr) => tr.stop());
+        activeVideoRec = null;
+        $("btnExportVideo").textContent = "Export Video";
+        $("btnSynthesize").disabled = false;
+      };
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      recorder.onstop = () => {
+        cleanup();
+        if (!cancelled && chunks.length > 0) {
+          const blob = new Blob(chunks, { type: mimeType || `video/${ext}` });
+          const base = (state.sourceLabel || "beluga").replace(/\.[^.]+$/, "");
+          downloadBlob(blob, `${base}_beluga.${ext}`);
+          setStatus(`Exported synchronized video (${base}_beluga.${ext}).`);
+        } else if (cancelled) {
+          setStatus("Video export cancelled.");
+        }
+      };
+
+      activeVideoRec = {
+        cancel: () => {
+          cancelled = true;
+          if (recorder.state !== "inactive") recorder.stop();
+        },
+      };
+
+      $("btnExportVideo").textContent = "Cancel Video";
+      $("btnSynthesize").disabled = true;
+      const t0 = state.audioCtx.currentTime + 0.05;
+      recorder.start(250);
+      for (const s of recSources) s.start(t0, 0);
+
+      const stepFrame = () => {
+        if (cancelled) return;
+        const wallElapsed = Math.max(0, state.audioCtx.currentTime - t0);
+        const scoreT = Math.min(duration, wallElapsed * recRate);
+        renderStackCanvas(expCanvas, 1280, scoreT);
+        // Mirror playhead live on the visible stacked view during export
+        state.cursorTime = scoreT;
+        updateTimecode(scoreT, duration);
+        renderStackCanvas();
+        const pct = Math.min(100, Math.round((wallElapsed / Math.max(recWallDur, 1e-6)) * 100));
+        setStatus(`Recording video (${ext.toUpperCase()})… ${wallElapsed.toFixed(1)}s / ${recWallDur.toFixed(1)}s (${pct}%)`);
+        if (wallElapsed >= recWallDur + 0.05) {
+          if (recorder.state !== "inactive") recorder.stop();
+          return;
+        }
+        rafId = requestAnimationFrame(stepFrame);
+      };
+      rafId = requestAnimationFrame(stepFrame);
     });
 
     window.addEventListener("resize", () => renderStackCanvas());
